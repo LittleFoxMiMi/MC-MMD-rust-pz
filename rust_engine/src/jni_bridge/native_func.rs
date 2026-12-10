@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use crate::animation::fbx_loader;
 use crate::animation::{VmdAnimation, VmdFile};
-use crate::model::{load_pmx, load_vrm};
+use crate::model::{
+    list_unitypackage_prefabs_json, load_fbx, load_pmx, load_unitypackage, load_vrm,
+};
 use crate::texture::load_texture;
 
 use super::{
@@ -44,6 +46,21 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRMMaterialRenderS
     let Ok(array) = env.new_int_array(states.len() as i32) else { return ptr::null_mut(); };
     if env.set_int_array_region(&array, 0, states).is_err() { return ptr::null_mut(); }
     array.into_raw()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetToonMaterialParameters(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return ptr::null_mut();
+    };
+    let value = model.lock().unwrap().toon_materials_json.clone();
+    env.new_string(value)
+        .map(|s| s.into_raw())
+        .unwrap_or(ptr::null_mut())
 }
 
 const VERSION: &str = "v1.0.6";
@@ -3464,6 +3481,22 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonPresent
     }
 }
 
+/// Match the camera orientation in model space while retaining the animated body pose.
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonHeadTarget(
+    _env: JNIEnv, _class: JClass, model: jlong, hide_head: jboolean, neck_pitch: jfloat,
+    bind_yaw: jfloat, x: jfloat, y: jfloat, z: jfloat, w: jfloat,
+) {
+    let target = glam::Quat::from_xyzw(x, y, z, w);
+    if !target.is_finite() || target.length_squared() < 1e-6 || !neck_pitch.is_finite() || !bind_yaw.is_finite() {
+        return;
+    }
+    let models = MODELS.read().unwrap();
+    if let Some(model_arc) = models.get(&model) {
+        model_arc.lock().unwrap().set_first_person_head_target(hide_head != 0, neck_pitch, bind_yaw, target);
+    }
+}
+
 /// 获取第一人称模式是否启用
 #[no_mangle]
 pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsFirstPersonMode(
@@ -4014,6 +4047,105 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelVRM(
             0
         }
     }
+}
+
+/// 加载 FBX 模型（基于 ufbx，复用 VRM 运行时与统一 VRC-Toon 材质协议）
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelFBX(
+    mut env: JNIEnv,
+    _class: JClass,
+    filename: JString,
+    _dir: JString,
+    _layer_count: jlong,
+) -> jlong {
+    let filename_str: String = match env.get_string(&filename) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+
+    match load_fbx(&filename_str) {
+        Ok(model) => register_model(model),
+        Err(e) => {
+            log::error!("Failed to load FBX: {}", e);
+            0
+        }
+    }
+}
+
+/// 加载 VRChat `.unitypackage` 模型（支持 Prefab 覆盖、lilToon/Poiyomi/MToon 材质、AlphaMask 与 VRCAvatarDescriptor）
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelUnityPackage(
+    mut env: JNIEnv,
+    _class: JClass,
+    filename: JString,
+    prefab_selector: JString,
+    _layer_count: jlong,
+) -> jlong {
+    let filename_str: String = match env.get_string(&filename) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let selector_str: Option<String> = if prefab_selector.is_null() {
+        None
+    } else {
+        env.get_string(&prefab_selector)
+            .ok()
+            .map(String::from)
+            .filter(|s| !s.trim().is_empty())
+    };
+
+    match load_unitypackage(&filename_str, selector_str.as_deref()) {
+        Ok(model) => register_model(model),
+        Err(e) => {
+            log::error!("Failed to load UnityPackage: {}", e);
+            0
+        }
+    }
+}
+
+/// 枚举 `.unitypackage` 中的候选角色 Prefab（返回 JSON 数组，供 UI 选择器与诊断使用）
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ListUnityPackagePrefabs(
+    mut env: JNIEnv,
+    _class: JClass,
+    filename: JString,
+) -> jstring {
+    let filename_str: String = match env.get_string(&filename) {
+        Ok(s) => s.into(),
+        Err(_) => return ptr::null_mut(),
+    };
+    if filename_str.trim().is_empty() {
+        return env
+            .new_string("{\"version\":1,\"prefabs\":[]}")
+            .map(|s| s.into_raw())
+            .unwrap_or(ptr::null_mut());
+    }
+    match list_unitypackage_prefabs_json(&filename_str) {
+        Ok(json_str) => env
+            .new_string(json_str)
+            .map(|s| s.into_raw())
+            .unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            log::error!("Failed to list UnityPackage prefabs: {}", e);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// 获取模型的 VRChat Avatar 3.0 菜单/换装/表情/滑块 JSON（非 `.unitypackage` 返回空串）
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRChatMenuJson(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return env.new_string("").map(|s| s.into_raw()).unwrap_or(ptr::null_mut());
+    };
+    let json_str = model.lock().unwrap().vrc_menu_json.clone();
+    env.new_string(json_str)
+        .map(|s| s.into_raw())
+        .unwrap_or(ptr::null_mut())
 }
 
 /// 查询模型是否为 VRM 格式

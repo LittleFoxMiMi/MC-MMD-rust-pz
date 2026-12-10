@@ -132,7 +132,7 @@ impl SpringBoneRuntime {
             let placement=self.placement; let terminal_tail=self.terminal_tail;
             let mut rebuilt=Self::new(self.source.clone(),bones);
             if terminal_tail {
-                let tails:std::collections::HashSet<_>=rebuilt.source.springs.iter().filter_map(|s|s.joints.last().map(|j|j.node)).collect();
+                let tails:std::collections::HashSet<_>=rebuilt.source.springs.iter().filter_map(|s| if s.joints.len()>=2 { s.joints.last().map(|j|j.node) } else { None }).collect();
                 for chain in &mut rebuilt.chains {chain.joints.retain(|j|!tails.contains(&j.bone_index));}
             }
             rebuilt.pending_reset=false; rebuilt.placement=placement; rebuilt.terminal_tail=terminal_tail;
@@ -378,6 +378,21 @@ fn collide_tail(
             let end = collider_transform.transform_point3(Vec3::from_array(tail));
             let closest = closest_point_on_segment(start, end, next_tail);
             push_out_from_sphere(closest, radius + hit_radius, next_tail)
+        }
+        ColliderShape::Plane { offset, normal } => {
+            let origin = collider_transform.transform_point3(Vec3::from_array(offset));
+            let world_normal = collider_transform
+                .transform_vector3(Vec3::from_array(normal))
+                .normalize_or_zero();
+            if world_normal.length_squared() <= 1e-6 {
+                return None;
+            }
+            let signed = (next_tail - origin).dot(world_normal);
+            if signed < hit_radius {
+                Some(next_tail + world_normal * (hit_radius - signed))
+            } else {
+                None
+            }
         }
     }
 }

@@ -58,6 +58,7 @@ fn check(version_one:bool) {
             assert!((radius-2.5).abs()<1e-5); assert!((offset[0].abs()-1.25).abs()<1e-5);
             if !version_one {assert!((offset[2]-3.75).abs()<1e-5,"VRM0 Unity extension handedness must be converted before glTF basis");}
         }
+        ColliderShape::Plane{..}=>panic!("unexpected plane collider"),
     }
     let model=&mut loaded.model;
     assert_eq!(model.bone_manager.bone_count(),8);assert_eq!(model.vertices.len(),6);

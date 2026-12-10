@@ -103,11 +103,11 @@ pub fn load_pmx<P: AsRef<Path>>(path: P) -> Result<MmdModel> {
     {
         let surface_count = mat.surface_count as u32;
 
-        submeshes.push(SubMesh {
-            begin_index: index_offset,
-            index_count: surface_count,
-            material_id: materials.len() as i32,
-        });
+        submeshes.push(SubMesh::new(
+            index_offset,
+            surface_count,
+            materials.len() as i32,
+        ));
 
         materials.push(MmdMaterial {
             name: mat.local_name.clone(),
@@ -197,8 +197,15 @@ pub fn load_pmx<P: AsRef<Path>>(path: P) -> Result<MmdModel> {
     let update_normals: Vec<Vec3> = vertices.iter().map(|v| v.normal).collect();
     let update_uvs: Vec<Vec2> = vertices.iter().map(|v| v.uv).collect();
 
+    let toon_materials: Vec<super::ToonMaterialParams> = materials
+        .iter()
+        .map(|m| super::ToonMaterialParams::from_pmx(m, &texture_paths))
+        .collect();
+    let toon_materials_json = super::ToonMaterialParams::serialize_list(&toon_materials);
+
     let mut model = MmdModel::new();
     model.name = model_name;
+    model.toon_materials_json = toon_materials_json;
     model.vertices = vertices.into();
     model.indices = indices.into();
     model.weights = weights.into();

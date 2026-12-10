@@ -1,0 +1,81 @@
+name: Build PZ Native Engine
+
+on:
+  push:
+    branches: [pz-build42]
+    paths:
+      - 'rust_engine/**'
+      - '.github/workflows/build-pz-native.yml'
+      - '.gitmodules'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'THIRD_PARTY_LICENSES.md'
+  pull_request:
+    branches: [pz-build42]
+    paths:
+      - 'rust_engine/**'
+      - '.github/workflows/build-pz-native.yml'
+      - '.gitmodules'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'THIRD_PARTY_LICENSES.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: ${{ matrix.platform }} x64
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            library: mmd_engine.dll
+          - platform: linux
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            library: libmmd_engine.so
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release library
+        run: cargo build --locked --release --lib --manifest-path rust_engine/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Run engine tests
+        run: cargo test --locked --release --lib --tests --manifest-path rust_engine/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Collect library and notices
+        shell: bash
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+          NATIVE_LIBRARY: ${{ matrix.library }}
+        run: |
+          output=rust_engine/target/pz-native
+          mkdir -p "$output/licenses"
+          cp "rust_engine/target/$NATIVE_TARGET/release/$NATIVE_LIBRARY" "$output/"
+          cp LICENSE NOTICE THIRD_PARTY_LICENSES.md "$output/"
+          cp rust_engine/deps/ufbx/LICENSE "$output/licenses/ufbx.txt"
+          cp rust_engine/deps/bullet3/LICENSE.txt "$output/licenses/bullet3.txt"
+          cp rust_engine/deps/mmd-rs/LICENSE "$output/licenses/mmd-rs.txt"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pz-native-${{ matrix.platform }}-x64
+          path: rust_engine/target/pz-native/
+          if-no-files-found: error

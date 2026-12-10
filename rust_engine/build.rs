@@ -110,4 +110,20 @@ fn main() {
     // 重新编译条件
     println!("cargo:rerun-if-changed={}", wrapper_dir);
     println!("cargo:rerun-if-changed={}", bullet3_dir);
+
+    // 编译 ufbx C99 单文件 FBX 解析器 + 桥接层
+    let ufbx_dir = "deps/ufbx";
+    let mut ufbx_build = cc::Build::new();
+    ufbx_build
+        .include(ufbx_dir)
+        .file(format!("{}/ufbx.c", ufbx_dir))
+        .file(format!("{}/ufbx_bridge.c", ufbx_dir))
+        .warnings(false)
+        .opt_level(2);
+    if !target.contains("msvc") {
+        ufbx_build.flag("-std=c99");
+    }
+    ufbx_build.compile("ufbx_bridge");
+    println!("cargo:rustc-link-lib=static=ufbx_bridge");
+    println!("cargo:rerun-if-changed={}", ufbx_dir);
 }

@@ -126,6 +126,8 @@ pub struct MmdModel {
     // 静态数据
     pub name: String,
     pub vrm_metadata: String,
+    pub toon_materials_json: String,
+    pub vrc_menu_json: String,
     pub(crate) vrm_material_render_states: Vec<i32>,
     pub(crate) vrm_expression_morphs: HashSet<usize>,
     pub vertices: Arc<Vec<RuntimeVertex>>,
@@ -272,6 +274,7 @@ pub struct MmdModel {
     // PZ render-only policy. Never shrink the physics skeleton or camera anchor.
     pz_first_person_active: bool,
     pz_hide_head: bool,
+    pz_head_target: Option<(Quat, Quat)>,
     pz_original_skinning: Vec<Mat4>,
     pz_camera_skinning: Vec<Mat4>,
     window_geometry_source: Option<Arc<WindowGeometrySource>>,
@@ -369,6 +372,8 @@ impl MmdModel {
             vrm_vmd_rest: None,
             vrm_extensions: None,
             vrm_metadata: String::new(),
+            toon_materials_json: String::new(),
+            vrc_menu_json: String::new(),
             vrm_material_render_states: Vec::new(),
             vrm_expression_morphs: HashSet::new(),
             model_transform: Mat4::IDENTITY,
@@ -425,6 +430,7 @@ impl MmdModel {
             first_person_enabled: false,
             pz_first_person_active: false,
             pz_hide_head: false,
+            pz_head_target: None,
             pz_original_skinning: Vec::new(),
             pz_camera_skinning: Vec::new(),
             window_geometry_source: None,
@@ -442,6 +448,9 @@ impl MmdModel {
         let mut pose = Self::new();
         pose.name = self.name.clone();
         pose.set_vrm(self.is_vrm);
+        pose.vrm_metadata = self.vrm_metadata.clone();
+        pose.toon_materials_json = self.toon_materials_json.clone();
+        pose.vrc_menu_json = self.vrc_menu_json.clone();
         pose.vrm_material_render_states = self.vrm_material_render_states.clone();
         pose.vrm_expression_morphs = self.vrm_expression_morphs.clone();
         pose.window_geometry_source = self.window_geometry_source.clone();
@@ -961,12 +970,25 @@ impl MmdModel {
     }
 
     pub fn set_first_person_presentation(&mut self, active: bool, hide_head: bool) {
-        // The PZ path no longer relies on material classification.
+        self.set_pz_first_person(active, hide_head, None);
+    }
+
+    pub fn set_first_person_head_target(&mut self, hide_head: bool, neck_pitch: f32, bind_yaw: f32, target: Quat) {
+        let bind = Quat::from_rotation_y(bind_yaw);
+        let neck = bind * Quat::from_rotation_x(neck_pitch) * bind.conjugate();
+        let head = target.normalize() * bind.conjugate();
+        self.set_pz_first_person(true, hide_head, Some((neck, head)));
+    }
+
+    fn set_pz_first_person(&mut self, active: bool, hide_head: bool, target: Option<(Quat, Quat)>) {
         self.set_first_person_mode(false);
-        if self.pz_first_person_active == active && self.pz_hide_head == hide_head { return; }
+        if self.pz_first_person_active == active && self.pz_hide_head == hide_head && self.pz_head_target == target {
+            return;
+        }
         self.restore_first_person_skinning();
         self.pz_first_person_active = active;
         self.pz_hide_head = hide_head;
+        self.pz_head_target = target;
         self.apply_first_person_presentation();
         // CPU vertices are refreshed by the next normal animation tick. Calling
         // update() here would skin its already-skinned input a second time.
@@ -1067,7 +1089,28 @@ impl MmdModel {
         self.init_look_bones();
         let Some(head) = self.head_bone_cached else { return; };
         self.pz_original_skinning.extend_from_slice(self.bone_manager.get_skinning_matrices());
-        let roots: Vec<usize> = self.look_neck_bone_cached.into_iter().chain(Some(head)).collect();
+        if let Some((neck_rotation, head_rotation)) = self.pz_head_target {
+            self.apply_first_person_head_target(head, neck_rotation, head_rotation);
+        } else {
+            self.apply_first_person_additive_look(head);
+        }
+        self.pz_camera_skinning.extend_from_slice(self.bone_manager.get_skinning_matrices());
+        if self.pz_hide_head {
+            let root = self.look_neck_bone_cached.unwrap_or(head);
+            let rest = self.bone_manager.get_bone(root).unwrap().initial_position;
+            let pivot = self.bone_manager.get_skinning_matrices()[root].transform_point3(rest);
+            let collapse = Mat4::from_translation(pivot) * Mat4::from_scale(Vec3::splat(0.0001))
+                * Mat4::from_translation(-pivot);
+            if self.pz_head_target.is_some() {
+                self.transform_head_chain(root, head, collapse);
+            } else {
+                self.transform_skinning_subtree(root, collapse);
+            }
+        }
+    }
+
+    fn apply_first_person_additive_look(&mut self, head: usize) {
+        let roots = self.look_neck_bone_cached.into_iter().chain(Some(head));
         for root in roots {
             let bone = self.bone_manager.get_bone(root).unwrap();
             let global = self.bone_manager.get_skinning_matrices()[root]
@@ -1092,14 +1135,35 @@ impl MmdModel {
         } else { self.head_angle_x + self.neck_angle_x };
         self.rotate_skinning_subtree(head, Quat::from_euler(glam::EulerRot::XYZ,
             head_pitch, self.head_angle_y, self.head_angle_z));
-        self.pz_camera_skinning.extend_from_slice(self.bone_manager.get_skinning_matrices());
-        if self.pz_hide_head {
-            let root = self.look_neck_bone_cached.unwrap_or(head);
-            let rest = self.bone_manager.get_bone(root).unwrap().initial_position;
-            let pivot = self.bone_manager.get_skinning_matrices()[root].transform_point3(rest);
-            let collapse = Mat4::from_translation(pivot) * Mat4::from_scale(Vec3::splat(0.0001))
-                * Mat4::from_translation(-pivot);
-            self.transform_skinning_subtree(root, collapse);
+    }
+
+    fn apply_first_person_head_target(&mut self, head: usize, neck_rotation: Quat, head_rotation: Quat) {
+        if let Some(neck) = self.look_neck_bone_cached {
+            let bone = self.bone_manager.get_bone(neck).unwrap();
+            let global = self.bone_manager.get_skinning_matrices()[neck] * Mat4::from_translation(bone.initial_position);
+            let parent = self.bone_manager.get_bone(bone.parent_index as usize).map_or(Mat4::IDENTITY, |parent| {
+                self.bone_manager.get_skinning_matrices()[bone.parent_index as usize] * Mat4::from_translation(parent.initial_position)
+            });
+            let (scale, _, position) = (parent.inverse() * global).to_scale_rotation_translation();
+            let corrected = parent * Mat4::from_scale_rotation_translation(scale, neck_rotation, position);
+            self.transform_head_chain(neck, head, corrected * global.inverse());
+        }
+        let rest = self.bone_manager.get_bone(head).unwrap().initial_position;
+        let global = self.bone_manager.get_skinning_matrices()[head] * Mat4::from_translation(rest);
+        let (scale, _, position) = global.to_scale_rotation_translation();
+        let corrected = Mat4::from_scale_rotation_translation(scale, head_rotation, position);
+        self.transform_skinning_subtree(head, corrected * global.inverse());
+    }
+
+    /// Neck side branches may contain the clavicles. Only move the head subtree
+    /// and its direct chain back to the neck, preserving the solved arm pose.
+    fn transform_head_chain(&mut self, neck: usize, head: usize, delta: Mat4) {
+        self.transform_skinning_subtree(head, delta);
+        let mut current = head;
+        while current != neck {
+            current = self.bone_manager.get_bone(current).unwrap().parent_index as usize;
+            let matrix = self.bone_manager.get_skinning_matrices()[current];
+            self.bone_manager.set_skinning_matrix(current, delta * matrix);
         }
     }
 
@@ -1693,7 +1757,7 @@ impl MmdModel {
         self.head_angle_x = pitch;
         self.head_angle_y = yaw;
         self.head_angle_z = roll;
-        if changed && self.pz_first_person_active {
+        if changed && self.pz_first_person_active && self.pz_head_target.is_none() {
             // Camera is queried immediately on the game thread, before the next
             // normal animation tick. Refresh both poses without ticking physics.
             self.restore_first_person_skinning();
@@ -3830,6 +3894,53 @@ mod tests {
         for (actual, expected) in model.bone_manager.get_skinning_matrices().iter().zip(original) {
             assert!(actual.abs_diff_eq(expected, 1e-6));
         }
+    }
+
+    #[test]
+    fn first_person_head_target_preserves_animated_neck_side_branches() {
+        let mut model = make_neck_head_test_model("Neck", 0);
+        let mut arm = BoneLink::new("Clavicle".into());
+        arm.parent_index = 0;
+        arm.initial_position = Vec3::new(0.25, 1.4, 0.0);
+        model.bone_manager.add_bone(arm);
+        let mut hand = BoneLink::new("Hand".into());
+        hand.parent_index = 2;
+        hand.initial_position = Vec3::new(0.6, 1.25, 0.4);
+        model.bone_manager.add_bone(hand);
+        let mut eye = BoneLink::new("Eye_L".into());
+        eye.parent_index = 1;
+        eye.initial_position = Vec3::new(-0.05, 1.75, 0.1);
+        model.bone_manager.add_bone(eye);
+        model.bone_manager.build_hierarchy();
+        model.begin_animation();
+        model.bone_manager.set_bone_rotation(0, Quat::from_euler(glam::EulerRot::YXZ, 0.8, -0.6, 0.1));
+        model.bone_manager.set_bone_rotation(1, Quat::from_euler(glam::EulerRot::YXZ, -0.3, 0.4, -0.2));
+        model.bone_manager.set_bone_rotation(2, Quat::from_rotation_z(0.5));
+        model.update_node_animation(false);
+        model.update_node_animation(true);
+        let original = model.bone_manager.get_skinning_matrices().to_vec();
+        let physics_head = model.bone_manager.get_global_transform(1);
+        let bind_yaw = 0.1;
+        let bind_forward = Quat::from_rotation_y(bind_yaw) * Vec3::Z;
+        for target in [Quat::IDENTITY, Quat::from_euler(glam::EulerRot::YXZ, -2.1, 1.2, 0.0)] {
+            model.set_first_person_head_target(false, 0.3, bind_yaw, target);
+            let visible = model.camera_skinning_matrices().to_vec();
+            let eye = model.camera_eye_tail_midpoint();
+            assert!(visible[1].transform_vector3(bind_forward).normalize().abs_diff_eq(target * Vec3::Z, 1e-5));
+            assert!(!visible[4].abs_diff_eq(original[4], 1e-3));
+            assert_eq!(model.bone_manager.get_global_transform(1), physics_head);
+            for index in [2, 3] { assert_eq!(visible[index], original[index]); }
+            model.set_first_person_head_target(true, 0.3, bind_yaw, target);
+            let hidden = model.bone_manager.get_skinning_matrices();
+            assert!(hidden[1].x_axis.length() < 0.001);
+            assert!(hidden[4].x_axis.length() < 0.001);
+            for index in [2, 3] { assert_eq!(hidden[index], original[index]); }
+            assert!(model.camera_eye_tail_midpoint().abs_diff_eq(eye, 1e-6));
+        }
+        model.set_first_person_presentation(true, false);
+        assert!(model.pz_head_target.is_none());
+        model.set_first_person_presentation(false, false);
+        assert_eq!(model.bone_manager.get_skinning_matrices(), original);
     }
 
     #[test]

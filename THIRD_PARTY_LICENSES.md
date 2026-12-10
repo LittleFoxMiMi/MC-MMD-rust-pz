@@ -12,6 +12,7 @@
 |------|------|--------|----------|
 | rapier3d | 0.32.0 | Apache-2.0 | https://github.com/dimforge/rapier |
 | glam | 0.31.0 | MIT 或 Apache-2.0 | https://github.com/bitshifter/glam-rs |
+| ufbx | 0.24.0 | MIT 或 Unlicense | https://github.com/ufbx/ufbx |
 | mmd (mmd-rs) | 0.0.6 | BSD-2-Clause | https://github.com/aankor/mmd-rs |
 | jni | 0.21 | MIT 或 Apache-2.0 | https://github.com/jni-rs/jni-rs |
 | nalgebra | 0.34 | Apache-2.0 | https://github.com/dimforge/nalgebra |

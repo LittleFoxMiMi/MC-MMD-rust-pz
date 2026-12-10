@@ -59,6 +59,18 @@ fn resolve_constraint(
                 weight: weight.clamp(0.0, 1.0),
             },
         ),
+        NodeConstraintKind::RollAxis {
+            source,
+            axis,
+            weight,
+        } => (
+            source,
+            NodeConstraintKind::RollAxis {
+                source,
+                axis: Vec3::from_array(axis).normalize_or_zero().to_array(),
+                weight: weight.clamp(0.0, 1.0),
+            },
+        ),
         NodeConstraintKind::Aim {
             source,
             aim_axis,
@@ -107,28 +119,14 @@ fn apply_constraint(bones: &mut BoneManager, state: &ConstraintNodeState) {
         NodeConstraintKind::Roll {
             roll_axis, weight, ..
         } => {
-            let src_current_local = current_local_rotation(bones, state.source);
-            let delta_src_quat = state.source_init_local_rotation.inverse() * src_current_local;
-            let delta_src_quat_in_parent = state.source_init_local_rotation
-                * delta_src_quat
-                * state.source_init_local_rotation.inverse();
-            let delta_src_quat_in_dst = state.target_init_local_rotation.inverse()
-                * delta_src_quat_in_parent
-                * state.target_init_local_rotation;
-
-            let roll_axis = axis_vector(roll_axis);
-            let to_vec = (delta_src_quat_in_dst * roll_axis).normalize_or_zero();
-            if to_vec.length_squared() <= 1e-6 {
+            apply_roll_constraint(bones, state, axis_vector(roll_axis), weight);
+        }
+        NodeConstraintKind::RollAxis { axis, weight, .. } => {
+            let roll_axis = Vec3::from_array(axis).normalize_or_zero();
+            if roll_axis.length_squared() <= 1e-6 {
                 return;
             }
-            let from_to_quat = Quat::from_rotation_arc(roll_axis, to_vec);
-            let desired_local =
-                state.target_init_local_rotation * from_to_quat.inverse() * delta_src_quat_in_dst;
-            let target_local = state
-                .target_init_local_rotation
-                .slerp(desired_local, weight)
-                .normalize_or_identity();
-            apply_local_rotation(bones, state.target, target_local);
+            apply_roll_constraint(bones, state, roll_axis, weight);
         }
         NodeConstraintKind::Aim {
             aim_axis, weight, ..
@@ -164,6 +162,35 @@ fn apply_constraint(bones: &mut BoneManager, state: &ConstraintNodeState) {
             apply_local_rotation(bones, state.target, target_local);
         }
     }
+}
+
+fn apply_roll_constraint(
+    bones: &mut BoneManager,
+    state: &ConstraintNodeState,
+    roll_axis: Vec3,
+    weight: f32,
+) {
+    let src_current_local = current_local_rotation(bones, state.source);
+    let delta_src_quat = state.source_init_local_rotation.inverse() * src_current_local;
+    let delta_src_quat_in_parent = state.source_init_local_rotation
+        * delta_src_quat
+        * state.source_init_local_rotation.inverse();
+    let delta_src_quat_in_dst = state.target_init_local_rotation.inverse()
+        * delta_src_quat_in_parent
+        * state.target_init_local_rotation;
+
+    let to_vec = (delta_src_quat_in_dst * roll_axis).normalize_or_zero();
+    if to_vec.length_squared() <= 1e-6 {
+        return;
+    }
+    let from_to_quat = Quat::from_rotation_arc(roll_axis, to_vec);
+    let desired_local =
+        state.target_init_local_rotation * from_to_quat.inverse() * delta_src_quat_in_dst;
+    let target_local = state
+        .target_init_local_rotation
+        .slerp(desired_local, weight)
+        .normalize_or_identity();
+    apply_local_rotation(bones, state.target, target_local);
 }
 
 fn apply_local_rotation(bones: &mut BoneManager, target_index: usize, target_local_rotation: Quat) {
@@ -292,6 +319,38 @@ mod tests {
         let target_local = local_rotation(bones.get_bone(2).unwrap().local_transform());
         let rotated_up = target_local * Vec3::Y;
         assert!(rotated_up.z.abs() > 0.0);
+    }
+
+    #[test]
+    fn roll_axis_constraint_should_ignore_wrist_bend_and_keep_only_forearm_twist() {
+        let mut bones = build_simple_bones();
+        let runtime = ConstraintRuntime::new(
+            vec![NodeConstraint {
+                target: 2,
+                kind: NodeConstraintKind::RollAxis {
+                    source: 1,
+                    axis: [1.0, 0.0, 0.0],
+                    weight: 0.5,
+                },
+            }],
+            &bones,
+        );
+        // Pure 100-degree wrist bend around Z + 20-degree forearm twist around X
+        let wrist_rot = Quat::from_rotation_z(100.0_f32.to_radians())
+            * Quat::from_rotation_x(20.0_f32.to_radians());
+        bones.set_global_transform(
+            1,
+            Mat4::from_rotation_translation(wrist_rot, Vec3::new(0.0, 1.0, 0.0)),
+        );
+        runtime.process(&mut bones);
+
+        let target_local = local_rotation(bones.get_bone(2).unwrap().local_transform());
+        // Forearm axis (+X) must NOT bend away from +X!
+        let rolled_x = target_local * Vec3::X;
+        assert!(rolled_x.x > 0.999, "twist bone must not bend: {:?}", rolled_x);
+        // Should carry ~half of the 20-degree X twist (~10 degrees)
+        let (_, angle) = target_local.to_axis_angle();
+        assert!((angle.to_degrees() - 10.0).abs() < 0.5, "got {} deg", angle.to_degrees());
     }
 
     #[test]

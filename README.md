@@ -259,16 +259,22 @@ EntityPlayer/
 
 ### 前置要求
 
-- Rust 1.70+（用于 rust_engine）
+- Rust stable、C/C++ 编译器（用于 rust_engine；Windows 使用 MSVC）
 - JDK 21+（用于 Minecraft mod）
 - Gradle 8.x
 
 ### 构建 rust_engine
 
+在仓库根目录执行：
+
 ```bash
-cd rust_engine
-cargo build --release
+git submodule update --init --recursive
+cargo build --locked --release --lib --manifest-path rust_engine/Cargo.toml
 ```
+
+Bullet3 由 Git 子模块提供；ufbx 及 FBX 桥接源码随仓库检出，不需要单独下载。依赖版本使用 `rust_engine/Cargo.lock`。
+
+PZ 的 [Build PZ Native Engine](.github/workflows/build-pz-native.yml) 工作流在推送引擎改动到 `pz-build42` 或手动运行时构建 Windows/Linux x64。在 GitHub Actions 对应运行的 **Artifacts** 中下载 `pz-native-windows-x64`（`mmd_engine.dll`）和 `pz-native-linux-x64`（`libmmd_engine.so`）。这个工作流不打包 Minecraft Mod，也不创建 GitHub Release。
 
 ### 构建 Minecraft Mod
 

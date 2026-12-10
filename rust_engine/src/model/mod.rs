@@ -6,6 +6,12 @@ mod runtime;
 mod submesh;
 
 mod bone_mapping;
+mod fbx_loader;
+mod toon_material;
+mod unity_ids;
+mod unity_yaml;
+mod unitypackage_loader;
+mod vrc_avatar_extras;
 mod vrm_extensions;
 mod vrm_loader;
 mod vrm_material;
@@ -14,10 +20,16 @@ mod vrm_morph;
 mod vrm_skeleton;
 mod vrm_vmd;
 
+pub use fbx_loader::{load_fbx, load_fbx_with_options, ExternalMaterial, FbxLoadOptions, VrcAvatarHints};
 pub use loader::load_pmx;
 pub use material::MmdMaterial;
 pub use runtime::{MmdModel, ModelVrDebugSnapshot, WindowGeometryFrame};
 pub use submesh::SubMesh;
+pub use toon_material::ToonMaterialParams;
+pub use unitypackage_loader::{
+    list_unitypackage_prefabs, list_unitypackage_prefabs_json, load_unitypackage,
+    UnityPackagePrefabInfo,
+};
 pub use vrm_extensions::{
     ColliderShape, ConstraintAxis, ExpressionOverride, FirstPersonConfig,
     FirstPersonMeshAnnotation, FirstPersonType, LookAtConfig, LookAtRangeMap, LookAtType,

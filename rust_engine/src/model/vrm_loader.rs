@@ -31,7 +31,12 @@ fn validate_nodes(document:&gltf::Document, extensions:&vrm_extensions::VrmExten
     for spring in &extensions.spring_bones.springs { indices.extend(spring.center);indices.extend(spring.joints.iter().map(|j|j.node)); }
     for c in &extensions.node_constraints {
         indices.push(c.target);
-        indices.push(match c.kind {vrm_extensions::NodeConstraintKind::Roll{source,..}|vrm_extensions::NodeConstraintKind::Aim{source,..}|vrm_extensions::NodeConstraintKind::Rotation{source,..}=>source});
+        indices.push(match c.kind {
+            vrm_extensions::NodeConstraintKind::Roll { source, .. }
+            | vrm_extensions::NodeConstraintKind::RollAxis { source, .. }
+            | vrm_extensions::NodeConstraintKind::Aim { source, .. }
+            | vrm_extensions::NodeConstraintKind::Rotation { source, .. } => source,
+        });
     }
     if indices.iter().any(|i|*i>=count) {return Err(MmdError::VrmParse("VRM extension references a missing node".into()));}
     Ok(())
@@ -58,6 +63,10 @@ fn remap_extensions_to_runtime_bones(mut extensions: vrm_extensions::VrmExtensio
         c.shape=match c.shape {
             vrm_extensions::ColliderShape::Sphere { offset:v, radius } => vrm_extensions::ColliderShape::Sphere { offset:offset(c.node,v),radius:radius*scale },
             vrm_extensions::ColliderShape::Capsule { offset:v, tail, radius } => vrm_extensions::ColliderShape::Capsule { offset:offset(c.node,v),tail:offset(c.node,tail),radius:radius*scale },
+            vrm_extensions::ColliderShape::Plane { offset:v, normal } => vrm_extensions::ColliderShape::Plane {
+                offset: offset(c.node, v),
+                normal: basis.transform_vector3(worlds[&c.node].transform_vector3(extension_vector(normal))).normalize_or_zero().to_array(),
+            },
         };
         c.node=remap(c.node).unwrap();
     }
@@ -77,7 +86,12 @@ fn remap_extensions_to_runtime_bones(mut extensions: vrm_extensions::VrmExtensio
     for c in &mut extensions.node_constraints {
         c.target=remap(c.target).unwrap();
         match &mut c.kind {
-            vrm_extensions::NodeConstraintKind::Roll {source,..} | vrm_extensions::NodeConstraintKind::Aim {source,..} | vrm_extensions::NodeConstraintKind::Rotation {source,..} => *source=remap(*source).unwrap(),
+            vrm_extensions::NodeConstraintKind::Roll { source, .. }
+            | vrm_extensions::NodeConstraintKind::RollAxis { source, .. }
+            | vrm_extensions::NodeConstraintKind::Aim { source, .. }
+            | vrm_extensions::NodeConstraintKind::Rotation { source, .. } => {
+                *source = remap(*source).unwrap()
+            }
         }
     }
     extensions
@@ -194,13 +208,35 @@ pub fn load_vrm_with_extensions<P: AsRef<Path>>(path: P) -> Result<LoadedVrmMode
     let update_normals: Vec<Vec3> = mesh.vertices.iter().map(|v| v.normal).collect();
     let update_uvs: Vec<Vec2> = mesh.vertices.iter().map(|v| v.uv).collect();
 
-    let mut model = MmdModel::new();
-    model.name = name;
-    model.vrm_metadata = metadata;
-    model.vrm_material_render_states = (0..materials.len()).flat_map(|i| {
+    let vrm_material_render_states: Vec<i32> = (0..materials.len()).flat_map(|i| {
         vrm_material::render_state(&raw["materials"][i],
             &raw["extensions"]["VRM"]["materialProperties"][i])
     }).collect();
+    let texture_to_image: Vec<usize> = document.textures().map(|t| t.source().index()).collect();
+    let toon_materials: Vec<super::ToonMaterialParams> = materials.iter().enumerate().map(|(i, m)| {
+        let rs = [
+            vrm_material_render_states[i * 4],
+            vrm_material_render_states[i * 4 + 1],
+            vrm_material_render_states[i * 4 + 2],
+            vrm_material_render_states[i * 4 + 3],
+        ];
+        super::ToonMaterialParams::from_vrm(
+            m,
+            &raw["materials"][i],
+            &raw["extensions"]["VRM"]["materialProperties"][i],
+            &texture_to_image,
+            &texture_paths,
+            rs,
+            vrm_ext.mtoon_materials.get(i).and_then(|o| o.as_ref()),
+        )
+    }).collect();
+    let toon_materials_json = super::ToonMaterialParams::serialize_list(&toon_materials);
+
+    let mut model = MmdModel::new();
+    model.name = name;
+    model.vrm_metadata = metadata;
+    model.toon_materials_json = toon_materials_json;
+    model.vrm_material_render_states = vrm_material_render_states;
     model.set_vrm(true);
     model.vertices = mesh.vertices.into();
     model.indices = mesh.indices.into();

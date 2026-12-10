@@ -207,6 +207,12 @@ pub enum NodeConstraintKind {
         roll_axis: ConstraintAxis,
         weight: f32,
     },
+    /// Arbitrary normalized roll axis in target bone runtime space (used by Unity single-axis RotationConstraint twist bones)
+    RollAxis {
+        source: usize,
+        axis: [f32; 3],
+        weight: f32,
+    },
     Aim {
         source: usize,
         aim_axis: ConstraintAxis,
@@ -234,6 +240,10 @@ pub enum ColliderShape {
         offset: [f32; 3],
         tail: [f32; 3],
         radius: f32,
+    },
+    Plane {
+        offset: [f32; 3],
+        normal: [f32; 3],
     },
 }
 

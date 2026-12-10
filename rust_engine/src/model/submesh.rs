@@ -6,6 +6,8 @@ pub struct SubMesh {
     pub begin_index: u32,
     pub index_count: u32,
     pub material_id: i32,
+    pub node_name: String,
+    pub default_visible: bool,
 }
 
 impl SubMesh {
@@ -14,6 +16,24 @@ impl SubMesh {
             begin_index,
             index_count,
             material_id,
+            node_name: String::new(),
+            default_visible: true,
+        }
+    }
+
+    pub fn with_node(
+        begin_index: u32,
+        index_count: u32,
+        material_id: i32,
+        node_name: String,
+        default_visible: bool,
+    ) -> Self {
+        Self {
+            begin_index,
+            index_count,
+            material_id,
+            node_name,
+            default_visible,
         }
     }
 }
