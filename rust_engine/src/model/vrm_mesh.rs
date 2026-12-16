@@ -99,3 +99,125 @@ pub(crate) fn skin_vertex(position: Vec3, normal: Vec3, bones: &[i32;4], weights
     }
     (p,n.normalize_or_zero())
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SkinTransform {
+    pub pos: Mat4,
+    pub normal: glam::Mat3A,
+}
+
+/// Deduplicated per-(bone, bind_matrix) lookup built once per model so combined
+/// skinning matrices and their inverse-transpose normal matrices are computed
+/// once per unique pair per frame instead of once per vertex per influence.
+#[derive(Debug)]
+pub(crate) struct VrmSkinLookup {
+    pub entries: Vec<(i32, Mat4)>,
+    pub vertex_slots: Vec<[u32; 4]>,
+    pub has_vrm_weights: bool,
+}
+
+impl VrmSkinLookup {
+    pub(crate) fn build(weights: &[VertexWeight]) -> Self {
+        use std::collections::HashMap;
+        let has_vrm = weights.iter().any(|w| matches!(w, VertexWeight::VrmBdef4 { .. }));
+        if !has_vrm {
+            return Self {
+                entries: Vec::new(),
+                vertex_slots: Vec::new(),
+                has_vrm_weights: false,
+            };
+        }
+        let mut entries: Vec<(i32, Mat4)> = Vec::new();
+        let mut dedup: HashMap<(i32, [u32; 16]), u32> = HashMap::new();
+        // Fast path per skin Arc pointer: (binds_ptr) -> Vec<Option<(i32, u32)>> indexed by joint.
+        let mut skin_cache: HashMap<usize, Vec<Option<(i32, u32)>>> = HashMap::new();
+        let mut vertex_slots: Vec<[u32; 4]> = Vec::with_capacity(weights.len());
+
+        for w in weights {
+            match w {
+                VertexWeight::VrmBdef4 { bones, weights: wts, joints, binds } => {
+                    let ptr = Arc::as_ptr(binds) as usize;
+                    let cache = skin_cache
+                        .entry(ptr)
+                        .or_insert_with(|| vec![None; binds.len()]);
+                    let mut slots = [u32::MAX; 4];
+                    for k in 0..4 {
+                        if wts[k] == 0.0 {
+                            continue;
+                        }
+                        let ji = joints[k] as usize;
+                        let bone = bones[k];
+                        if let Some(Some((cached_bone, slot))) = cache.get(ji) {
+                            if *cached_bone == bone {
+                                slots[k] = *slot;
+                                continue;
+                            }
+                        }
+                        let bind = binds.get(ji).copied().unwrap_or(Mat4::IDENTITY);
+                        let raw = bind.to_cols_array();
+                        let bits = raw.map(f32::to_bits);
+                        let slot = *dedup.entry((bone, bits)).or_insert_with(|| {
+                            let idx = entries.len() as u32;
+                            entries.push((bone, bind));
+                            idx
+                        });
+                        if let Some(cell) = cache.get_mut(ji) {
+                            *cell = Some((bone, slot));
+                        }
+                        slots[k] = slot;
+                    }
+                    vertex_slots.push(slots);
+                }
+                _ => vertex_slots.push([u32::MAX; 4]),
+            }
+        }
+
+        Self {
+            entries,
+            vertex_slots,
+            has_vrm_weights: true,
+        }
+    }
+
+    pub(crate) fn prepare_into(&self, matrices: &[Mat4], out: &mut Vec<SkinTransform>) {
+        out.clear();
+        if !self.has_vrm_weights {
+            return;
+        }
+        out.reserve(self.entries.len());
+        for &(bone, bind) in &self.entries {
+            let bone_mat = if bone < 0 {
+                Mat4::IDENTITY
+            } else {
+                matrices.get(bone as usize).copied().unwrap_or(Mat4::IDENTITY)
+            };
+            let pos = bone_mat * bind;
+            let normal = glam::Mat3A::from_mat4(pos.inverse().transpose());
+            out.push(SkinTransform { pos, normal });
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn skin_vertex_cached(
+    position: Vec3,
+    normal: Vec3,
+    weights: &[f32; 4],
+    slots: &[u32; 4],
+    palette: &[SkinTransform],
+) -> (Vec3, Vec3) {
+    let mut p = Vec3::ZERO;
+    let mut n = glam::Vec3A::ZERO;
+    let n_in = glam::Vec3A::from(normal);
+    for i in 0..4 {
+        let w = weights[i];
+        if w == 0.0 {
+            continue;
+        }
+        let slot = slots[i] as usize;
+        let t = &palette[slot];
+        p += t.pos.transform_point3(position) * w;
+        n += (t.normal * n_in) * w;
+    }
+    (p, Vec3::from(n).normalize_or_zero())
+}

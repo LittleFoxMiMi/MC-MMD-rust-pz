@@ -43,6 +43,7 @@ pub struct ModelVrDebugSnapshot {
 struct WindowGeometrySource {
     vertices: Arc<Vec<RuntimeVertex>>,
     weights: Arc<Vec<VertexWeight>>,
+    vrm_skin: Arc<super::vrm_mesh::VrmSkinLookup>,
     morphs: Vec<Arc<Vec<crate::morph::VertexMorphOffset>>>,
     normal_morphs: Vec<Arc<Vec<crate::morph::VertexMorphOffset>>>,
 }
@@ -63,20 +64,68 @@ impl WindowGeometryFrame {
         if output.len()!=indices.len()*6 || matrices.len()!=self.matrices.len()
             || !Arc::ptr_eq(&self.source,&previous.source) || indices.windows(2).any(|p|p[0]>=p[1])
             || indices.iter().any(|&i|i<0||i as usize>=self.vertex_count()) {return false;}
-        let mut positions:Vec<Vec3>=indices.iter().map(|&i|self.source.vertices[i as usize].position).collect();
-        for (morph,offsets) in self.source.morphs.iter().enumerate(){
-            let a=previous.effective.get(morph).copied().unwrap_or(0.0);
-            let b=self.effective.get(morph).copied().unwrap_or(0.0);
-            let weight=a+(b-a)*alpha;
-            if weight==0.0 {continue;}
-            for entry in offsets.iter() {
-                if let Ok(slot)=indices.binary_search(&(entry.vertex_index as i32)){positions[slot]+=entry.offset*weight;}
-            }
+        let mut active_morphs: Vec<(usize, f32)> = Vec::new();
+        for (morph, offsets) in self.source.morphs.iter().enumerate() {
+            if offsets.is_empty() { continue; }
+            let a = previous.effective.get(morph).copied().unwrap_or(0.0);
+            let b = self.effective.get(morph).copied().unwrap_or(0.0);
+            let weight = a + (b - a) * alpha;
+            if weight != 0.0 { active_morphs.push((morph, weight)); }
         }
-        for (slot,&index) in indices.iter().enumerate(){
-            let (p,n)=compute_vertex_skinning(positions[slot],self.normals.get(index as usize).copied().unwrap_or(self.source.vertices[index as usize].normal),&self.source.weights[index as usize],matrices);
+        let morphed_positions: Option<Vec<Vec3>> = if active_morphs.is_empty() {
+            None
+        } else {
+            let mut positions: Vec<Vec3> = indices.iter().map(|&i| self.source.vertices[i as usize].position).collect();
+            let first = indices.first().copied().unwrap_or(0);
+            let last = indices.last().copied().unwrap_or(-1);
+            for (morph, weight) in active_morphs {
+                for entry in self.source.morphs[morph].iter() {
+                    let vi = entry.vertex_index as i32;
+                    if vi < first || vi > last { continue; }
+                    if let Ok(slot) = indices.binary_search(&vi) {
+                        positions[slot] += entry.offset * weight;
+                    }
+                }
+            }
+            Some(positions)
+        };
+        let mut vrm_palette = Vec::new();
+        self.source.vrm_skin.prepare_into(matrices, &mut vrm_palette);
+        let vrm_slots = if self.source.vrm_skin.has_vrm_weights {
+            Some(self.source.vrm_skin.vertex_slots.as_slice())
+        } else {
+            None
+        };
+        let vrm_pal_ref = if vrm_palette.is_empty() { None } else { Some(vrm_palette.as_slice()) };
+        let vertices = &self.source.vertices;
+        let weights = &self.source.weights;
+        let normals = &self.normals;
+        let morphed_ref = morphed_positions.as_deref();
+        let skin_one = |(slot, out_chunk): (usize, &mut [f32])| {
+            let index = indices[slot] as usize;
+            let base_pos = morphed_ref.map_or_else(|| vertices[index].position, |m| m[slot]);
+            let base_norm = normals.get(index).copied().unwrap_or(vertices[index].normal);
+            let (p, n) = compute_vertex_skinning_cached(
+                base_pos,
+                base_norm,
+                &weights[index],
+                index,
+                matrices,
+                vrm_slots,
+                vrm_pal_ref,
+            );
             // Java render space reflects X. Interleaved vec3 position + normal.
-            output[slot*6..slot*6+6].copy_from_slice(&[-p.x,p.y,p.z,-n.x,n.y,n.z]);
+            out_chunk[0] = -p.x;
+            out_chunk[1] = p.y;
+            out_chunk[2] = p.z;
+            out_chunk[3] = -n.x;
+            out_chunk[4] = n.y;
+            out_chunk[5] = n.z;
+        };
+        if indices.len() >= 1024 {
+            output.par_chunks_exact_mut(6).enumerate().for_each(skin_one);
+        } else {
+            output.chunks_exact_mut(6).enumerate().for_each(skin_one);
         }
         true
     }
@@ -85,17 +134,41 @@ impl WindowGeometryFrame {
         let source = &self.source;
         let count = source.vertices.len();
         if output.len() != count * 6 { return false; }
-        let mut positions: Vec<Vec3> = source.vertices.iter().map(|v| v.position).collect();
-        for (offsets, &weight) in source.morphs.iter().zip(&self.effective) {
-            if weight == 0.0 { continue; }
-            for entry in offsets.iter() {
-                if let Some(p) = positions.get_mut(entry.vertex_index as usize) { *p += entry.offset * weight; }
+        let has_active_morph = source.morphs.iter().zip(&self.effective)
+            .any(|(offsets, &weight)| weight != 0.0 && !offsets.is_empty());
+        let morphed_positions: Option<Vec<Vec3>> = if has_active_morph {
+            let mut positions: Vec<Vec3> = source.vertices.iter().map(|v| v.position).collect();
+            for (offsets, &weight) in source.morphs.iter().zip(&self.effective) {
+                if weight == 0.0 { continue; }
+                for entry in offsets.iter() {
+                    if let Some(p) = positions.get_mut(entry.vertex_index as usize) { *p += entry.offset * weight; }
+                }
             }
-        }
+            Some(positions)
+        } else {
+            None
+        };
+        let mut vrm_palette = Vec::new();
+        source.vrm_skin.prepare_into(&self.matrices, &mut vrm_palette);
+        let vrm_slots = if source.vrm_skin.has_vrm_weights {
+            Some(source.vrm_skin.vertex_slots.as_slice())
+        } else {
+            None
+        };
+        let vrm_pal_ref = if vrm_palette.is_empty() { None } else { Some(vrm_palette.as_slice()) };
+        let morphed_ref = morphed_positions.as_deref();
         let (pos, norm) = output.split_at_mut(count * 3);
         pos.par_chunks_mut(3).zip(norm.par_chunks_mut(3)).enumerate().for_each(|(i,(p,n))| {
-            let (position, normal) = compute_vertex_skinning(positions[i], self.normals.get(i).copied().unwrap_or(source.vertices[i].normal),
-                &source.weights[i], &self.matrices);
+            let base_pos = morphed_ref.map_or_else(|| source.vertices[i].position, |m| m[i]);
+            let (position, normal) = compute_vertex_skinning_cached(
+                base_pos,
+                self.normals.get(i).copied().unwrap_or(source.vertices[i].normal),
+                &source.weights[i],
+                i,
+                &self.matrices,
+                vrm_slots,
+                vrm_pal_ref,
+            );
             p.copy_from_slice(&position.to_array()); n.copy_from_slice(&normal.to_array());
         });
         true
@@ -279,6 +352,8 @@ pub struct MmdModel {
     pz_original_skinning: Vec<Mat4>,
     pz_camera_skinning: Vec<Mat4>,
     window_geometry_source: Option<Arc<WindowGeometrySource>>,
+    vrm_skin_lookup: Option<Arc<super::vrm_mesh::VrmSkinLookup>>,
+    vrm_skin_palette_buf: Vec<super::vrm_mesh::SkinTransform>,
     /// 头部骨骼索引缓存（模型加载后计算一次）
     head_bone_index: Option<usize>,
     /// 每个子网格是否属于头部（基于顶点位置自动检测）
@@ -436,6 +511,8 @@ impl MmdModel {
             pz_original_skinning: Vec::new(),
             pz_camera_skinning: Vec::new(),
             window_geometry_source: None,
+            vrm_skin_lookup: None,
+            vrm_skin_palette_buf: Vec::new(),
             head_bone_index: None,
             head_submesh_flags: Vec::new(),
             head_detection_initialized: false,
@@ -456,6 +533,7 @@ impl MmdModel {
         pose.vrm_material_render_states = self.vrm_material_render_states.clone();
         pose.vrm_expression_morphs = self.vrm_expression_morphs.clone();
         pose.window_geometry_source = self.window_geometry_source.clone();
+        pose.vrm_skin_lookup = self.vrm_skin_lookup.clone();
         pose.vertices = Arc::clone(&self.vertices);
         pose.weights = Arc::clone(&self.weights);
         pose.vertex_edge_scales = Arc::clone(&self.vertex_edge_scales);
@@ -1012,34 +1090,73 @@ impl MmdModel {
         }
     }
 
+    fn ensure_vrm_skin_lookup(&mut self) -> Arc<super::vrm_mesh::VrmSkinLookup> {
+        let weights = &self.weights;
+        self.vrm_skin_lookup
+            .get_or_insert_with(|| Arc::new(super::vrm_mesh::VrmSkinLookup::build(weights)))
+            .clone()
+    }
+
     /// A second view of the evaluated frame, before head collapse. Never ticks
     /// animation/IK/physics or changes the primary view's matrices and vertices.
     /// Layout: all positions (3 floats/vertex), then all normals.
     pub fn copy_character_window_geometry(&self, output: &mut [f32]) -> bool {
         let count = self.vertices.len();
         if output.len() != count * 6 || self.weights.len() != count { return false; }
-        let mut positions: Vec<Vec3> = self.vertices.iter().map(|v| v.position).collect();
         let mut effective = vec![0.0; self.morph_manager.morph_count()];
         self.morph_manager.compute_effective_weights_into(&mut effective);
-        for (index, weight) in effective.iter().copied().enumerate() {
-            if weight == 0.0 { continue; }
-            let Some(morph) = self.morph_manager.get_morph(index) else { continue; };
-            if morph.morph_type != crate::morph::MorphType::Vertex { continue; }
-            for offset in morph.vertex_offsets.iter() {
-                if let Some(position) = positions.get_mut(offset.vertex_index as usize) {
-                    *position += offset.offset * weight;
+        let has_vertex_morph = effective.iter().copied().enumerate().any(|(index, weight)| {
+            weight != 0.0
+                && self.morph_manager.get_morph(index).is_some_and(|m| {
+                    m.morph_type == crate::morph::MorphType::Vertex && !m.vertex_offsets.is_empty()
+                })
+        });
+        let morphed_positions: Option<Vec<Vec3>> = if has_vertex_morph {
+            let mut positions: Vec<Vec3> = self.vertices.iter().map(|v| v.position).collect();
+            for (index, weight) in effective.iter().copied().enumerate() {
+                if weight == 0.0 { continue; }
+                let Some(morph) = self.morph_manager.get_morph(index) else { continue; };
+                if morph.morph_type != crate::morph::MorphType::Vertex { continue; }
+                for offset in morph.vertex_offsets.iter() {
+                    if let Some(position) = positions.get_mut(offset.vertex_index as usize) {
+                        *position += offset.offset * weight;
+                    }
                 }
             }
-        }
+            Some(positions)
+        } else {
+            None
+        };
         let matrices = self.camera_skinning_matrices();
         let normals = self.morphed_normals();
         let vertices = &self.vertices;
         let weights = &self.weights;
+        let mut vrm_palette = Vec::new();
+        let vrm_slots = if let Some(ref lookup) = self.vrm_skin_lookup {
+            if lookup.has_vrm_weights {
+                lookup.prepare_into(matrices, &mut vrm_palette);
+                Some(lookup.vertex_slots.as_slice())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let vrm_pal_ref = if vrm_palette.is_empty() { None } else { Some(vrm_palette.as_slice()) };
+        let morphed_ref = morphed_positions.as_deref();
         let (pos, norm) = output.split_at_mut(count * 3);
         pos.par_chunks_mut(3).zip(norm.par_chunks_mut(3)).enumerate()
             .for_each(|(index, (p, n))| {
-                let (position, normal) = compute_vertex_skinning(positions[index],
-                    normals.get(index).copied().unwrap_or(vertices[index].normal), &weights[index], matrices);
+                let base_pos = morphed_ref.map_or_else(|| vertices[index].position, |m| m[index]);
+                let (position, normal) = compute_vertex_skinning_cached(
+                    base_pos,
+                    normals.get(index).copied().unwrap_or(vertices[index].normal),
+                    &weights[index],
+                    index,
+                    matrices,
+                    vrm_slots,
+                    vrm_pal_ref,
+                );
                 p.copy_from_slice(&position.to_array());
                 n.copy_from_slice(&normal.to_array());
             });
@@ -1047,6 +1164,7 @@ impl MmdModel {
     }
 
     pub fn capture_window_geometry_frame(&mut self) -> WindowGeometryFrame {
+        let vrm_skin = self.ensure_vrm_skin_lookup();
         let source = self.window_geometry_source.get_or_insert_with(|| {
             let morphs = (0..self.morph_manager.morph_count()).map(|i| {
                 self.morph_manager.get_morph(i).filter(|m| m.morph_type == crate::morph::MorphType::Vertex)
@@ -1054,12 +1172,28 @@ impl MmdModel {
                     .unwrap_or_default()
             }).collect();
             let normal_morphs=(0..self.morph_manager.morph_count()).map(|i| self.morph_manager.get_morph(i).unwrap().normal_offsets.clone()).collect();
-            Arc::new(WindowGeometrySource { vertices: self.vertices.clone(), weights: self.weights.clone(), morphs, normal_morphs })
+            Arc::new(WindowGeometrySource { vertices: self.vertices.clone(), weights: self.weights.clone(), vrm_skin, morphs, normal_morphs })
         }).clone();
         let mut effective = vec![0.0; self.morph_manager.morph_count()];
         self.morph_manager.compute_effective_weights_into(&mut effective);
-        let mut normals:Vec<_>=if self.is_vrm {source.vertices.iter().map(|v|v.normal).collect()}else{Vec::new()};
-        for (offsets,&w) in source.normal_morphs.iter().zip(&effective) { if w!=0. { for entry in offsets.iter() { normals[entry.vertex_index as usize]+=entry.offset*w; } } }
+        let has_normal_morph = self.is_vrm
+            && source.normal_morphs.iter().zip(&effective).any(|(offsets, &w)| w != 0.0 && !offsets.is_empty());
+        let mut normals: Vec<Vec3> = if has_normal_morph {
+            source.vertices.iter().map(|v| v.normal).collect()
+        } else {
+            Vec::new()
+        };
+        if has_normal_morph {
+            for (offsets, &w) in source.normal_morphs.iter().zip(&effective) {
+                if w != 0.0 {
+                    for entry in offsets.iter() {
+                        if let Some(dst) = normals.get_mut(entry.vertex_index as usize) {
+                            *dst += entry.offset * w;
+                        }
+                    }
+                }
+            }
+        }
         WindowGeometryFrame { source, matrices: self.camera_skinning_matrices().to_vec(), effective, normals }
     }
 
@@ -1344,20 +1478,30 @@ impl MmdModel {
     }
 
     fn morphed_normals(&self) -> Vec<Vec3> {
-        if !self.is_vrm {return Vec::new();}
-        let mut normals:Vec<_>=self.vertices.iter().map(|v|v.normal).collect();
-        let mut effective=vec![0.;self.morph_manager.morph_count()];
+        if !self.is_vrm { return Vec::new(); }
+        let mut effective = vec![0.0; self.morph_manager.morph_count()];
         self.morph_manager.compute_effective_weights_into(&mut effective);
-        for (i,w) in effective.into_iter().enumerate() {
-            if w==0. {continue;}
-            for o in self.morph_manager.get_morph(i).unwrap().normal_offsets.iter() { normals[o.vertex_index as usize]+=o.offset*w; }
+        let has_normal_morph = effective.iter().enumerate().any(|(i, &w)| {
+            w != 0.0 && self.morph_manager.get_morph(i).is_some_and(|m| !m.normal_offsets.is_empty())
+        });
+        if !has_normal_morph { return Vec::new(); }
+        let mut normals: Vec<_> = self.vertices.iter().map(|v| v.normal).collect();
+        for (i, w) in effective.into_iter().enumerate() {
+            if w == 0.0 { continue; }
+            for o in self.morph_manager.get_morph(i).unwrap().normal_offsets.iter() {
+                if let Some(dst) = normals.get_mut(o.vertex_index as usize) {
+                    *dst += o.offset * w;
+                }
+            }
         }
         normals
     }
     /// 更新顶点（蒙皮计算）- 使用 rayon 并行加速
     pub fn update(&mut self) {
         let morph_normals=self.morphed_normals();
+        let vrm_lookup = self.ensure_vrm_skin_lookup();
         let bone_matrices = self.bone_manager.get_skinning_matrices();
+        vrm_lookup.prepare_into(bone_matrices, &mut self.vrm_skin_palette_buf);
         let vertex_count = self.vertices.len();
         let raw_len = vertex_count * 3;
 
@@ -1383,6 +1527,16 @@ impl MmdModel {
         // 并行蒙皮计算
         let weights = &self.weights;
         let vertices = &self.vertices;
+        let vrm_slots = if vrm_lookup.has_vrm_weights {
+            Some(vrm_lookup.vertex_slots.as_slice())
+        } else {
+            None
+        };
+        let vrm_pal = if self.vrm_skin_palette_buf.is_empty() {
+            None
+        } else {
+            Some(self.vrm_skin_palette_buf.as_slice())
+        };
 
         // 将输出切片分块，每个顶点对应 3 个 f32
         let pos_raw = &mut self.update_positions_raw;
@@ -1402,11 +1556,14 @@ impl MmdModel {
                 |(((((pos_out, norm_out), pos_chunk), norm_chunk), (i,vertex)), weight)| {
                     // 使用 pos_out（即 update_positions，已应用 Morph）作为蒙皮输入
                     let morph_position = *pos_out;
-                    let (pos, norm) = compute_vertex_skinning(
+                    let (pos, norm) = compute_vertex_skinning_cached(
                         morph_position, // 使用已应用 Morph 的位置
                         morph_normals.get(i).copied().unwrap_or(vertex.normal),
                         weight,
-                        &bone_matrices,
+                        i,
+                        bone_matrices,
+                        vrm_slots,
+                        vrm_pal,
                     );
 
                     *pos_out = pos;
@@ -3815,9 +3972,10 @@ mod tests {
             VertexWeight::Bdef4{bones:[0,1,0,1],weights:[0.1,0.2,0.3,0.4]},
             VertexWeight::Sdef{bones:[0,1],weight:0.4,c:Vec3::new(0.1,0.2,0.3),r0:Vec3::X,r1:Vec3::Y},
             VertexWeight::Qdef{bones:[0,1,0,1],weights:[0.1,0.2,0.3,0.4]}];
+        let vrm_skin = Arc::new(crate::model::vrm_mesh::VrmSkinLookup::build(&weights));
         let source=Arc::new(WindowGeometrySource{
             vertices:(0..5).map(|i|RuntimeVertex{position:Vec3::new(i as f32,1.0,0.2),normal:Vec3::Y,uv:Vec2::ZERO}).collect::<Vec<_>>().into(),
-            weights:weights.into(),normal_morphs:vec![],morphs:vec![vec![(1,Vec3::X),(3,Vec3::Z),(4,Vec3::Y)].into_iter()
+            weights:weights.into(),vrm_skin,normal_morphs:vec![],morphs:vec![vec![(1,Vec3::X),(3,Vec3::Z),(4,Vec3::Y)].into_iter()
                 .map(|(vertex_index,offset)| crate::morph::VertexMorphOffset {vertex_index,offset}).collect::<Vec<_>>().into()]});
         let a=WindowGeometryFrame{source:source.clone(),matrices:vec![Mat4::IDENTITY;2],effective:vec![0.2],normals:vec![Vec3::Y;5]};
         let b=WindowGeometryFrame{source:source.clone(),matrices:vec![Mat4::IDENTITY;2],effective:vec![0.8],normals:vec![Vec3::Y;5]};
@@ -4156,6 +4314,115 @@ mod tests {
         model.init_material_visibility();
         model
     }
+
+    #[test]
+    fn vrm_skin_lookup_matches_direct_and_parallel_late_arms() {
+        let mut model = MmdModel::new();
+        model.set_vrm(true);
+        for i in 0..3 {
+            let mut b = BoneLink::new(format!("b{i}"));
+            b.initial_position = Vec3::new(i as f32 * 0.3, i as f32 * 0.5, 0.0);
+            if i > 0 { b.parent_index = (i - 1) as i32; }
+            model.bone_manager.add_bone(b);
+        }
+        let bind_a = Arc::new(vec![
+            Mat4::from_scale_rotation_translation(Vec3::new(1.0, 1.2, 0.8), Quat::from_rotation_y(0.3), Vec3::new(0.1, -0.2, 0.05)),
+            Mat4::from_scale_rotation_translation(Vec3::new(0.9, 1.0, 1.1), Quat::from_rotation_z(-0.2), Vec3::new(-0.05, 0.1, 0.2)),
+            Mat4::IDENTITY,
+        ]);
+        // Identical bind_b should deduplicate with bind_a.
+        let bind_b = Arc::new((*bind_a).clone());
+        let n = 1500usize;
+        let mut vertices = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 * 0.01;
+            vertices.push(RuntimeVertex {
+                position: Vec3::new(t.sin(), t.cos(), (t * 0.5).sin()),
+                normal: Vec3::new(0.3, 0.8, -0.5).normalize(),
+                uv: Vec2::new(0.25, 0.75),
+            });
+            let binds = if i % 2 == 0 { bind_a.clone() } else { bind_b.clone() };
+            weights.push(VertexWeight::VrmBdef4 {
+                bones: [0, 1, 2, 0],
+                weights: [0.5, 0.3, 0.2, 0.0],
+                joints: [0, 1, 2, 0],
+                binds,
+            });
+        }
+        model.vertices = Arc::new(vertices);
+        model.weights = Arc::new(weights);
+        model.update_positions = model.vertices.iter().map(|v| v.position).collect();
+        model.update_normals = model.vertices.iter().map(|v| v.normal).collect();
+        model.update_uvs = model.vertices.iter().map(|v| v.uv).collect();
+
+        let mats = vec![
+            Mat4::from_scale_rotation_translation(Vec3::new(1.1, 0.9, 1.0), Quat::from_rotation_x(0.4), Vec3::new(0.2, 0.3, -0.1)),
+            Mat4::from_scale_rotation_translation(Vec3::new(1.0, 1.3, 0.85), Quat::from_rotation_y(-0.6), Vec3::new(-0.1, 0.4, 0.2)),
+            Mat4::from_rotation_translation(Quat::from_rotation_z(0.5), Vec3::new(0.0, -0.2, 0.3)),
+        ];
+        let lookup = model.ensure_vrm_skin_lookup();
+        assert!(lookup.has_vrm_weights);
+        assert_eq!(lookup.entries.len(), 3, "identical (bone, bind) pairs across skins should deduplicate");
+        let mut palette = Vec::new();
+        lookup.prepare_into(&mats, &mut palette);
+        for i in 0..n {
+            let v = &model.vertices[i];
+            let expected = compute_vertex_skinning(v.position, v.normal, &model.weights[i], &mats);
+            let actual = compute_vertex_skinning_cached(
+                v.position,
+                v.normal,
+                &model.weights[i],
+                i,
+                &mats,
+                Some(lookup.vertex_slots.as_slice()),
+                Some(palette.as_slice()),
+            );
+            assert!((expected.0 - actual.0).length() < 1e-5);
+            assert!((expected.1 - actual.1).length() < 1e-5);
+        }
+
+        // Verify parallel evaluate_late_arms (>= 1024 vertices) matches direct skinning.
+        model.bone_manager.build_hierarchy();
+        model.begin_animation();
+        model.update_node_animation(false);
+        model.end_animation();
+        model.update();
+        let f1 = model.capture_window_geometry_frame();
+        let f2 = model.capture_window_geometry_frame();
+        let ids: Vec<i32> = (0..n as i32).collect();
+        let mut out = vec![0.0f32; n * 6];
+        assert!(f2.evaluate_late_arms(&f1, 0.5, &ids, &mats, &mut out));
+        for i in 0..n {
+            let v = &model.vertices[i];
+            let (ep, en) = compute_vertex_skinning(v.position, v.normal, &model.weights[i], &mats);
+            let got_p = Vec3::new(-out[i * 6], out[i * 6 + 1], out[i * 6 + 2]);
+            let got_n = Vec3::new(-out[i * 6 + 3], out[i * 6 + 4], out[i * 6 + 5]);
+            assert!((ep - got_p).length() < 1e-5);
+            assert!((en - got_n).length() < 1e-5);
+        }
+    }
+}
+
+/// 计算单个顶点的蒙皮（优先使用预计算的 VRM/VRC 蒙皮矩阵缓存）
+#[inline(always)]
+fn compute_vertex_skinning_cached(
+    position: Vec3,
+    normal: Vec3,
+    weight: &VertexWeight,
+    vertex_index: usize,
+    matrices: &[Mat4],
+    vrm_slots: Option<&[[u32; 4]]>,
+    vrm_palette: Option<&[super::vrm_mesh::SkinTransform]>,
+) -> (Vec3, Vec3) {
+    if let VertexWeight::VrmBdef4 { weights, .. } = weight {
+        if let (Some(slots), Some(palette)) = (vrm_slots, vrm_palette) {
+            if let Some(v_slots) = slots.get(vertex_index) {
+                return super::vrm_mesh::skin_vertex_cached(position, normal, weights, v_slots, palette);
+            }
+        }
+    }
+    compute_vertex_skinning(position, normal, weight, matrices)
 }
 
 /// 计算单个顶点的蒙皮

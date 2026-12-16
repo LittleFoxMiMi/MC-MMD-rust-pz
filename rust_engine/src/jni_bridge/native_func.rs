@@ -19,14 +19,14 @@ use super::{
 };
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRMMetadata(env:JNIEnv,_class:JClass,handle:jlong)->jstring {
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVRMMetadata(env:JNIEnv,_class:JClass,handle:jlong)->jstring {
     let Some(model)=MODELS.read().unwrap().get(&handle).cloned() else {return ptr::null_mut();};
     let value=model.lock().unwrap().vrm_metadata.clone();
     env.new_string(value).map(|s|s.into_raw()).unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRMMaterialParameters(env:JNIEnv,_class:JClass,handle:jlong,index:jint)->jstring {
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVRMMaterialParameters(env:JNIEnv,_class:JClass,handle:jlong,index:jint)->jstring {
     let Some(model)=MODELS.read().unwrap().get(&handle).cloned() else {return ptr::null_mut();};
     let model=model.lock().unwrap();
     let Ok(value)=serde_json::from_str::<serde_json::Value>(&model.vrm_metadata) else {return ptr::null_mut();};
@@ -37,7 +37,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRMMaterialParamet
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRMMaterialRenderStates(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVRMMaterialRenderStates(
     env: JNIEnv, _class: JClass, handle: jlong,
 ) -> jni::sys::jintArray {
     let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else { return ptr::null_mut(); };
@@ -49,7 +49,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRMMaterialRenderS
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetToonMaterialParameters(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetToonMaterialParameters(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -65,7 +65,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetToonMaterialParame
 
 /// 复制逐顶点描边倍率（PMX vertex edge_scale；非 PMX 填充 1.0）到 Direct ByteBuffer
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyVertexEdgeScalesToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyVertexEdgeScalesToBuffer(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -114,7 +114,7 @@ static WINDOW_FRAMES: once_cell::sync::Lazy<std::sync::RwLock<std::collections::
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZVehicleMotion(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZVehicleMotion(
     env: JNIEnv, _class: JClass, handle: jlong, values: JFloatArray,
 ) -> jboolean {
     let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else { return 0; };
@@ -131,14 +131,14 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZVehicleMotion(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZAsyncPhysics(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZAsyncPhysics(
     _env: JNIEnv, _class: JClass, handle: jlong, enabled: jboolean,
 ) -> jboolean {
     let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else { return 0; };
     model.lock().unwrap().set_async_physics(enabled != 0); 1
 }
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPZAsyncPhysicsStats(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetPZAsyncPhysicsStats(
     env: JNIEnv, _class: JClass, handle: jlong, values: JLongArray,
 ) {
     if env.get_array_length(&values).unwrap_or(0) < 4 { return; }
@@ -147,7 +147,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPZAsyncPhysicsStat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CaptureCharacterWindowFrame(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CaptureCharacterWindowFrame(
     env: JNIEnv, _class: JClass, model: jlong, palette: JByteBuffer, uvs: JByteBuffer,
 ) -> jlong {
     let Some(owner) = MODELS.read().unwrap().get(&model).cloned() else { return 0; };
@@ -167,7 +167,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CaptureCharacterWindo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_EvaluateCharacterWindowFrame(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_EvaluateCharacterWindowFrame(
     env: JNIEnv, _class: JClass, frame: jlong, buffer: JByteBuffer,
 ) -> jint {
     // Drop the registry lock before the expensive work; delete/model updates never wait for skinning.
@@ -181,12 +181,12 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_EvaluateCharacterWind
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ReleaseCharacterWindowFrame(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ReleaseCharacterWindowFrame(
     _env: JNIEnv, _class: JClass, frame: jlong,
 ) { WINDOW_FRAMES.write().unwrap().remove(&frame); }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_EvaluatePZLateArms(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_EvaluatePZLateArms(
     env: JNIEnv,_class:JClass,previous:jlong,frame:jlong,alpha:jfloat,
     indices:JByteBuffer,palette:JByteBuffer,geometry:JByteBuffer,
 ) -> jint {
@@ -212,7 +212,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_EvaluatePZLateArms(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZWeaponTransform(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZWeaponTransform(
     env: JNIEnv, _class: JClass, handle: jlong, values: JFloatArray,
 ) -> jboolean {
     let mut data = [0.0f32; 16];
@@ -229,7 +229,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZWeaponTransform(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZRootMorphPlacement(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZRootMorphPlacement(
     _env: JNIEnv, _class: JClass, model: jlong, enabled: jboolean,
 ) -> jboolean {
     let models = MODELS.read().unwrap();
@@ -239,7 +239,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZRootMorphPlaceme
 
 /// Read-only prediction from a scene's dense, VMD-composed direct weights.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PredictPZRootMorphHeight(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_PredictPZRootMorphHeight(
     env: JNIEnv, _class: JClass, model: jlong, weights: JFloatArray,
 ) -> jfloat {
     let count = env.get_array_length(&weights).unwrap_or(0) as usize;
@@ -251,7 +251,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PredictPZRootMorphHei
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPZRootMorphHeight(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetPZRootMorphHeight(
     _env: JNIEnv, _class: JClass, model: jlong,
 ) -> jfloat {
     let models = MODELS.read().unwrap();
@@ -260,7 +260,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPZRootMorphHeight(
 
 /// Instance policy; calibration temporarily opts out, upstream defaults stay intact.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZLegIKSuppressed(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZLegIKSuppressed(
     _env: JNIEnv, _class: JClass, model: jlong, suppressed: jboolean,
 ) {
     let models = MODELS.read().unwrap();
@@ -271,7 +271,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZLegIKSuppressed(
 
 /// Frame-local IK and sparse facial Morph overrides; model zero probes ABI support.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZPlaybackOptions(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZPlaybackOptions(
     env: JNIEnv, _class: JClass, model: jlong, ik: jboolean, indices: JIntArray, weights: JFloatArray,
 ) -> jboolean {
     let count = env.get_array_length(&indices).unwrap_or(0) as usize;
@@ -294,7 +294,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZPlaybackOptions(
 
 /// Optional per-submission policy; legacy callers retain replacement Morph clearing.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZManualMorphPreservation(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZManualMorphPreservation(
     _env: JNIEnv, _class: JClass, model: jlong, enabled: jboolean,
 ) -> jboolean {
     let models = MODELS.read().unwrap();
@@ -306,7 +306,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZManualMorphPrese
 
 /// Native-space QPS deltas for the optional original PZ turning overlay.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZActionTurnTransforms(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZActionTurnTransforms(
     env: JNIEnv, _class: JClass, model: jlong, indices: JIntArray, values: JFloatArray,
 ) {
     let count = env.get_array_length(&indices).unwrap_or(0) as usize;
@@ -328,7 +328,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZActionTurnTransf
 
 /// One immutable PZ frame submission; Java UI threads never touch native poses.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPZAnimationState(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPZAnimationState(
     env: JNIEnv, _class: JClass, model: jlong, handles: JLongArray,
     frames: JFloatArray, additive: JBooleanArray, indices: JIntArray, weights: JFloatArray,
 ) {
@@ -384,7 +384,7 @@ fn make_additive_rotation(qx: f32, qy: f32, qz: f32, qw: f32) -> Option<glam::Qu
 
 /// 获取版本号
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVersion(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVersion(
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
@@ -398,7 +398,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVersion(
 /// # Safety
 /// Java 侧必须保证 data 为有效的 Rust 堆指针，pos 在数据范围内
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ReadByte(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ReadByte(
     _env: JNIEnv,
     _class: JClass,
     data: jlong,
@@ -417,7 +417,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ReadByte(
 /// # Safety
 /// Java 侧必须保证 data 为有效指针且 len 不超过实际数据长度
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyDataToByteBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyDataToByteBuffer(
     env: JNIEnv,
     _class: JClass,
     buffer: JByteBuffer,
@@ -457,7 +457,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyDataToByteBuffer(
 
 /// 加载 PMX 模型
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelPMX(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadModelPMX(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -491,7 +491,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelPMX(
 
 /// 加载 PMD 模型（暂不支持）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelPMD(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadModelPMD(
     _env: JNIEnv,
     _class: JClass,
     _filename: JString,
@@ -504,7 +504,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelPMD(
 
 /// Create a separate idle pose without opening any model or texture file.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ForkIdlePose(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ForkIdlePose(
     _env: JNIEnv,
     _class: JClass,
     source: jlong,
@@ -517,7 +517,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ForkIdlePose(
 
 /// 删除模型
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteModel(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_DeleteModel(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -528,7 +528,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteModel(
 
 /// 更新模型
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_UpdateModel(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_UpdateModel(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -548,7 +548,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_UpdateModel(
 
 /// PZ Debug: evaluate exactly once and copy three native-order u64 CPU durations.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_UpdateModelProfiled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_UpdateModelProfiled(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -571,7 +571,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_UpdateModelProfiled(
 
 /// 获取顶点数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVertexCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVertexCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -587,7 +587,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVertexCount(
 /// # Safety
 /// 返回的裸指针仅在当前帧内有效，Java 侧必须在同一帧内完成读取
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPoss(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetPoss(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -608,7 +608,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPoss(
 
 /// 获取法线数据指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetNormals(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetNormals(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -629,7 +629,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetNormals(
 
 /// 获取 UV 数据指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetUVs(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetUVs(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -654,7 +654,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetUVs(
 
 /// 获取索引元素大小
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetIndexElementSize(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetIndexElementSize(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -664,7 +664,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetIndexElementSize(
 
 /// 获取索引数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetIndexCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetIndexCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -678,7 +678,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetIndexCount(
 
 /// 获取索引数据指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetIndices(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetIndices(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -696,7 +696,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetIndices(
 
 /// 获取材质数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -710,7 +710,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialCount(
 
 /// 获取材质纹理路径
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialTex(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialTex(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -736,7 +736,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialTex(
 
 /// 获取材质 Sphere 纹理路径
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTex(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialSpTex(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -762,7 +762,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTex(
 
 /// 获取材质 Toon 纹理路径
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialToonTex(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialToonTex(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -795,7 +795,7 @@ thread_local! {
 
 /// 获取材质环境光颜色指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialAmbient(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialAmbient(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -825,7 +825,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialAmbient(
 
 /// 获取材质漫反射颜色指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialDiffuse(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialDiffuse(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -855,7 +855,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialDiffuse(
 
 /// 获取材质高光颜色指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpecular(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialSpecular(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -885,7 +885,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpecular(
 
 /// 获取材质高光强度
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpecularPower(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialSpecularPower(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -906,7 +906,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpecularPo
 
 /// 获取材质透明度
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialAlpha(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialAlpha(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -924,7 +924,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialAlpha(
 
 /// 获取纹理乘法因子指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialTextureMulFactor(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialTextureMulFactor(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -937,7 +937,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialTextureMul
 
 /// 获取纹理加法因子指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialTextureAddFactor(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialTextureAddFactor(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -949,7 +949,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialTextureAdd
 
 /// 获取 Sphere 纹理模式
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTextureMode(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialSpTextureMode(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -964,7 +964,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTextureM
 
 /// 获取 Sphere 纹理乘法因子
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTextureMulFactor(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialSpTextureMulFactor(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -976,7 +976,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTextureM
 
 /// 获取 Sphere 纹理加法因子
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTextureAddFactor(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialSpTextureAddFactor(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -988,7 +988,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialSpTextureA
 
 /// 获取 Toon 纹理乘法因子
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialToonTextureMulFactor(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialToonTextureMulFactor(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -1000,7 +1000,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialToonTextur
 
 /// 获取 Toon 纹理加法因子
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialToonTextureAddFactor(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialToonTextureAddFactor(
     _env: JNIEnv,
     _class: JClass,
     _model: jlong,
@@ -1012,7 +1012,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialToonTextur
 
 /// 获取材质双面标志
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialBothFace(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialBothFace(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1038,7 +1038,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialBothFace(
 
 /// 获取子网格数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetSubMeshCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1052,7 +1052,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshCount(
 
 /// 获取子网格材质 ID
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshMaterialID(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetSubMeshMaterialID(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1071,7 +1071,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshMaterialID(
 
 /// 获取子网格起始索引
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshBeginIndex(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetSubMeshBeginIndex(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1090,7 +1090,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshBeginIndex(
 
 /// 获取子网格索引数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshVertexCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetSubMeshVertexCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1114,7 +1114,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSubMeshVertexCount
 /// 切换动画（支持多动画层）
 /// layer: 动画层ID（0-3），0为基础层，1-3为叠加层
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ChangeModelAnim(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ChangeModelAnim(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1137,7 +1137,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ChangeModelAnim(
 
 /// 重置物理
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResetModelPhysics(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ResetModelPhysics(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1151,7 +1151,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResetModelPhysics(
 
 /// 加载动画
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadAnimation(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadAnimation(
     mut env: JNIEnv,
     _class: JClass,
     model_handle: jlong,
@@ -1251,7 +1251,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadAnimation(
 
 /// 预加载 FBX 文件到缓存（避免首次加载动画时阻塞）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PreloadFbxFile(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_PreloadFbxFile(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -1281,7 +1281,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PreloadFbxFile(
 
 /// 列出 FBX 文件中所有 AnimationStack 名称（JSON 数组）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ListFbxStacks(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ListFbxStacks(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -1314,7 +1314,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ListFbxStacks(
 
 /// 清除 FBX 文件缓存
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ClearFbxCache(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ClearFbxCache(
     _env: JNIEnv,
     _class: JClass,
 ) {
@@ -1324,7 +1324,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ClearFbxCache(
 
 /// 删除动画
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteAnimation(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_DeleteAnimation(
     _env: JNIEnv,
     _class: JClass,
     anim: jlong,
@@ -1335,7 +1335,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteAnimation(
 
 /// 查询动画是否包含相机数据
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasCameraData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_HasCameraData(
     _env: JNIEnv,
     _class: JClass,
     anim: jlong,
@@ -1354,7 +1354,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasCameraData(
 
 /// 获取动画最大帧数（包含相机轨道）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetAnimMaxFrame(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetAnimMaxFrame(
     _env: JNIEnv,
     _class: JClass,
     anim: jlong,
@@ -1370,7 +1370,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetAnimMaxFrame(
 /// 获取相机变换数据，写入 ByteBuffer
 /// 布局: pos_x, pos_y, pos_z (3×f32) + rot_x, rot_y, rot_z (3×f32) + fov (f32) + is_perspective (i32) = 32 字节
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetCameraTransform(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetCameraTransform(
     env: JNIEnv,
     _class: JClass,
     anim: jlong,
@@ -1412,7 +1412,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetCameraTransform(
 /// 查询动画是否包含骨骼关键帧
 /// Position, forward, up, vertical FOV, distance (11 f32), perspective: 48 bytes.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetCameraView(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetCameraView(
     env: JNIEnv, _class: JClass, anim: jlong, frame: jfloat, buffer: JByteBuffer,
 ) {
     if !frame.is_finite() { return; }
@@ -1429,7 +1429,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetCameraView(
 
 /// 查询动画是否包含骨骼关键帧
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasBoneData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_HasBoneData(
     _env: JNIEnv,
     _class: JClass,
     anim: jlong,
@@ -1448,7 +1448,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasBoneData(
 
 /// 查询动画是否包含表情关键帧
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasMorphData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_HasMorphData(
     _env: JNIEnv,
     _class: JClass,
     anim: jlong,
@@ -1468,7 +1468,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasMorphData(
 /// 将 source 动画的骨骼和 Morph 数据合并到 target 动画中
 /// 实现方式：克隆 target → 合并 source → 替换回 HashMap
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_MergeAnimation(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_MergeAnimation(
     _env: JNIEnv,
     _class: JClass,
     target: jlong,
@@ -1494,7 +1494,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_MergeAnimation(
 /// 设置模型全局变换（用于人物移动时传递位置给物理系统）
 /// 传入 4x4 矩阵的 16 个 float 值（列主序）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetModelTransform(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetModelTransform(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1529,7 +1529,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetModelTransform(
 /// pos_x, pos_y, pos_z: 模型位置（已缩放）
 /// yaw: 人物朝向角度（弧度）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetModelPositionAndYaw(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetModelPositionAndYaw(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1547,7 +1547,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetModelPositionAndYa
 
 /// 设置头部角度
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetHeadAngle(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetHeadAngle(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1565,7 +1565,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetHeadAngle(
 
 /// Separate first-person neck/head pitch, preserving the head-only legacy API.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetNeckHeadAngle(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetNeckHeadAngle(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1583,7 +1583,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetNeckHeadAngle(
 /// eye_x: 上下看的角度（弧度，正值向上）
 /// eye_y: 左右看的角度（弧度，正值向左）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetEyeAngle(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetEyeAngle(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1600,7 +1600,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetEyeAngle(
 /// 设置眼球最大转动角度
 /// max_angle: 最大角度（弧度），默认 0.35（约 20 度）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetEyeMaxAngle(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetEyeMaxAngle(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1615,7 +1615,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetEyeMaxAngle(
 
 /// 启用/禁用眼球追踪
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetEyeTrackingEnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetEyeTrackingEnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1630,7 +1630,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetEyeTrackingEnabled
 
 /// 获取眼球追踪是否启用
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsEyeTrackingEnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsEyeTrackingEnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1651,7 +1651,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsEyeTrackingEnabled(
 
 /// 启用/禁用自动眨眼
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetAutoBlinkEnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetAutoBlinkEnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1666,7 +1666,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetAutoBlinkEnabled(
 
 /// 获取自动眨眼是否启用
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsAutoBlinkEnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsAutoBlinkEnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1689,7 +1689,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsAutoBlinkEnabled(
 /// interval: 眨眼间隔（秒），默认 4.0
 /// duration: 眨眼持续时间（秒），默认 0.15
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBlinkParams(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetBlinkParams(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1710,7 +1710,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBlinkParams(
 /// 播放指定层的动画
 /// layer: 动画层ID（0-3）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PlayLayer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_PlayLayer(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1726,7 +1726,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PlayLayer(
 /// 停止指定层的动画
 /// layer: 动画层ID（0-3）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_StopLayer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_StopLayer(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1742,7 +1742,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_StopLayer(
 /// 暂停指定层的动画
 /// layer: 动画层ID（0-3）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PauseLayer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_PauseLayer(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1758,7 +1758,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_PauseLayer(
 /// 恢复指定层的动画
 /// layer: 动画层ID（0-3）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResumeLayer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ResumeLayer(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1775,7 +1775,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResumeLayer(
 /// layer: 动画层ID（0-3）
 /// weight: 权重值（0.0 - 1.0）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerWeight(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetLayerWeight(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1793,7 +1793,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerWeight(
 /// layer: 动画层ID（0-3）
 /// speed: 速度倍率（0.0+，1.0为正常速度）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerSpeed(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetLayerSpeed(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1811,7 +1811,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerSpeed(
 /// layer: 动画层ID（0-3）
 /// frame: 目标帧号
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SeekLayer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SeekLayer(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1830,7 +1830,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SeekLayer(
 /// fadeIn: 淡入时间（秒）
 /// fadeOut: 淡出时间（秒）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerFadeTimes(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetLayerFadeTimes(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1855,7 +1855,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerFadeTimes(
 /// - animation: 动画句柄（0表示清除动画）
 /// - transition_time: 过渡时间（秒），推荐 0.2 ~ 0.5 秒
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_TransitionLayerTo(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_TransitionLayerTo(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1879,7 +1879,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_TransitionLayerTo(
 /// 获取动画层最大帧数
 /// layer: 动画层ID（0-3）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetLayerMaxFrame(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetLayerMaxFrame(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1895,7 +1895,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetLayerMaxFrame(
 
 /// 检测层动画是否播放完毕（非循环动画到达末帧）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsLayerAnimationFinished(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsLayerAnimationFinished(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1917,7 +1917,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsLayerAnimationFinis
 /// 设置层骨骼遮罩（按根骨骼名，仅影响该骨骼及其子孙）
 /// bone_name 为 null 时清除遮罩
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerBoneMask(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetLayerBoneMask(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1950,7 +1950,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerBoneMask(
 /// 设置层骨骼排除集（按根骨骼名，该骨骼及其子孙不受动画影响）
 /// bone_name 为 null 时清除排除
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerBoneExclude(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetLayerBoneExclude(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -1983,7 +1983,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerBoneExclude(
 /// 设置动画层是否循环播放
 /// loop_play: true=循环，false=播放到尾帧后停留
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerLoop(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetLayerLoop(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2003,7 +2003,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetLayerLoop(
 
 /// 加载纹理（带路径去重缓存）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadTexture(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadTexture(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -2044,7 +2044,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadTexture(
 
 /// 删除纹理
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteTexture(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_DeleteTexture(
     _env: JNIEnv,
     _class: JClass,
     tex: jlong,
@@ -2055,7 +2055,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteTexture(
 
 /// 获取纹理宽度
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetTextureX(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetTextureX(
     _env: JNIEnv,
     _class: JClass,
     tex: jlong,
@@ -2066,7 +2066,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetTextureX(
 
 /// 获取纹理高度
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetTextureY(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetTextureY(
     _env: JNIEnv,
     _class: JClass,
     tex: jlong,
@@ -2077,7 +2077,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetTextureY(
 
 /// 获取纹理数据指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetTextureData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetTextureData(
     _env: JNIEnv,
     _class: JClass,
     tex: jlong,
@@ -2091,7 +2091,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetTextureData(
 
 /// 检查纹理是否有透明通道
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_TextureHasAlpha(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_TextureHasAlpha(
     _env: JNIEnv,
     _class: JClass,
     tex: jlong,
@@ -2123,7 +2123,7 @@ fn next_matrix_id() -> i64 {
 
 /// 创建矩阵
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CreateMat(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CreateMat(
     _env: JNIEnv,
     _class: JClass,
 ) -> jlong {
@@ -2135,7 +2135,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CreateMat(
 
 /// 删除矩阵
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteMat(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_DeleteMat(
     _env: JNIEnv,
     _class: JClass,
     mat: jlong,
@@ -2146,7 +2146,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_DeleteMat(
 
 /// 将矩阵数据复制到 ByteBuffer（64 字节 = 16 floats）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyMatToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyMatToBuffer(
     env: JNIEnv,
     _class: JClass,
     mat: jlong,
@@ -2174,7 +2174,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyMatToBuffer(
 
 /// 获取右手矩阵
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetRightHandMat(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetRightHandMat(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2195,7 +2195,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetRightHandMat(
 
 /// 获取左手矩阵
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetLeftHandMat(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetLeftHandMat(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2220,7 +2220,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetLeftHandMat(
 
 /// 初始化模型物理系统
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitPhysics(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_InitPhysics(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2237,7 +2237,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitPhysics(
 
 /// 重置物理系统
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResetPhysics(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ResetPhysics(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2251,7 +2251,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResetPhysics(
 
 /// 启用/禁用物理
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPhysicsEnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPhysicsEnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2266,7 +2266,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPhysicsEnabled(
 
 /// 获取物理是否启用
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsPhysicsEnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsPhysicsEnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2283,7 +2283,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsPhysicsEnabled(
 
 /// 获取物理是否已初始化
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasPhysics(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_HasPhysics(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2300,7 +2300,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_HasPhysics(
 
 /// 获取物理调试信息（返回 JSON 字符串）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPhysicsDebugInfo(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetPhysicsDebugInfo(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2324,7 +2324,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetPhysicsDebugInfo(
 
 /// 获取材质是否可见
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsMaterialVisible(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsMaterialVisible(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2345,7 +2345,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsMaterialVisible(
 
 /// 设置材质可见性
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMaterialVisible(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetMaterialVisible(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2361,7 +2361,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMaterialVisible(
 
 /// 根据材质名称设置可见性（支持部分匹配，返回匹配的材质数量）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMaterialVisibleByName(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetMaterialVisibleByName(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2383,7 +2383,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMaterialVisibleByN
 
 /// 设置所有材质可见性
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetAllMaterialsVisible(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetAllMaterialsVisible(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2398,7 +2398,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetAllMaterialsVisibl
 
 /// 获取材质名称
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialName(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialName(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2420,7 +2420,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialName(
 
 /// 获取所有材质名称（JSON 数组格式）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialNames(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialNames(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2453,7 +2453,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialNames(
 
 /// 获取骨骼数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetBoneCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2468,7 +2468,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneCount(
 /// 获取蒙皮矩阵数据指针（用于 GPU 蒙皮）
 /// 返回所有骨骼的蒙皮矩阵（skinning matrix = global * inverse_bind）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSkinningMatrices(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetSkinningMatrices(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2486,7 +2486,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetSkinningMatrices(
 
 /// 复制蒙皮矩阵到 ByteBuffer（线程安全，用于 GPU 蒙皮）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopySkinningMatricesToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopySkinningMatricesToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2526,7 +2526,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopySkinningMatricesT
 
 /// Camera pose including view following, before render-only head scaling.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyCameraSkinningMatricesToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyCameraSkinningMatricesToBuffer(
     env: JNIEnv, _class: JClass, model: jlong, buffer: JByteBuffer,
 ) -> jint {
     let models = MODELS.read().unwrap();
@@ -2543,7 +2543,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyCameraSkinningMat
 /// 获取顶点骨骼索引数据指针（ivec4 格式，用于 GPU 蒙皮）
 /// Read-only secondary view. Validate capacity before taking mutable buffer slices.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyCharacterWindowGeometry(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyCharacterWindowGeometry(
     env: JNIEnv, _class: JClass, model: jlong, buffer: JByteBuffer,
 ) -> jint {
     let models = MODELS.read().unwrap();
@@ -2560,7 +2560,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyCharacterWindowGe
 
 /// 获取顶点骨骼索引数据指针（ivec4 格式，用于 GPU 蒙皮）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneIndices(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetBoneIndices(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2579,7 +2579,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneIndices(
 
 /// 复制骨骼索引到 ByteBuffer（线程安全）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyBoneIndicesToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyBoneIndicesToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2619,7 +2619,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyBoneIndicesToBuff
 
 /// 获取顶点骨骼权重数据指针（vec4 格式，用于 GPU 蒙皮）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneWeights(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetBoneWeights(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2638,7 +2638,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneWeights(
 
 /// 复制骨骼权重到 ByteBuffer（线程安全）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyBoneWeightsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyBoneWeightsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2678,7 +2678,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyBoneWeightsToBuff
 
 /// 获取原始顶点位置数据指针（未蒙皮，用于 GPU 蒙皮）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetOriginalPositions(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetOriginalPositions(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2697,7 +2697,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetOriginalPositions(
 
 /// 复制原始顶点位置到 ByteBuffer（线程安全）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyOriginalPositionsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyOriginalPositionsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2737,7 +2737,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyOriginalPositions
 
 /// 获取原始法线数据指针（未蒙皮，用于 GPU 蒙皮）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetOriginalNormals(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetOriginalNormals(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2756,7 +2756,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetOriginalNormals(
 
 /// 复制原始法线到 ByteBuffer（线程安全）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyOriginalNormalsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyOriginalNormalsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2796,7 +2796,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyOriginalNormalsTo
 
 /// 获取 GPU 蒙皮调试信息（返回 JSON 字符串）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuSkinningDebugInfo<'a>(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetGpuSkinningDebugInfo<'a>(
     env: JNIEnv<'a>,
     _class: JClass,
     model: jlong,
@@ -2874,7 +2874,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuSkinningDebugIn
 
 /// 仅更新动画（不执行 CPU 蒙皮，用于 GPU 蒙皮模式）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_UpdateAnimationOnly(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_UpdateAnimationOnly(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2889,7 +2889,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_UpdateAnimationOnly(
 
 /// 初始化 GPU 蒙皮数据
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitGpuSkinningData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_InitGpuSkinningData(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2907,7 +2907,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitGpuSkinningData(
 
 /// 初始化 GPU Morph 数据
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitGpuMorphData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_InitGpuMorphData(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2921,7 +2921,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitGpuMorphData(
 
 /// 获取顶点 Morph 数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVertexMorphCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVertexMorphCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2935,7 +2935,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVertexMorphCount(
 
 /// 获取 GPU Morph 偏移数据指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuMorphOffsets(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetGpuMorphOffsets(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2950,7 +2950,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuMorphOffsets(
 
 /// 获取 GPU Morph 偏移数据大小（字节）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuMorphOffsetsSize(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetGpuMorphOffsetsSize(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2964,7 +2964,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuMorphOffsetsSiz
 
 /// 获取 GPU Morph 权重数据指针
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuMorphWeights(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetGpuMorphWeights(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2979,7 +2979,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuMorphWeights(
 
 /// 同步 GPU Morph 权重（从 MorphManager 更新到 GPU 缓冲区）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SyncGpuMorphWeights(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SyncGpuMorphWeights(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -2993,7 +2993,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SyncGpuMorphWeights(
 
 /// 复制 GPU Morph 偏移数据到 ByteBuffer
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuMorphOffsetsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyGpuMorphOffsetsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3031,7 +3031,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuMorphOffsetsTo
 
 /// 复制 GPU Morph 权重数据到 ByteBuffer
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuMorphWeightsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyGpuMorphWeightsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3070,7 +3070,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuMorphWeightsTo
 
 /// 获取 GPU Morph 是否已初始化
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsGpuMorphInitialized(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsGpuMorphInitialized(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3098,7 +3098,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsGpuMorphInitialized
 /// - -1: 文件加载失败
 /// - -2: 模型不存在
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ApplyVpdMorph(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ApplyVpdMorph(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3153,7 +3153,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ApplyVpdMorph(
 
 /// 重置所有 Morph 权重和 VPD 骨骼姿势覆盖
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResetAllMorphs(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ResetAllMorphs(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3169,7 +3169,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ResetAllMorphs(
 
 /// 设置单个 Morph 权重（通过名称）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMorphWeightByName(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetMorphWeightByName(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3195,7 +3195,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMorphWeightByName(
 
 /// 获取 Morph 数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMorphCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMorphCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3210,7 +3210,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMorphCount(
 
 /// 获取 Morph 名称（通过索引）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMorphName(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMorphName(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3232,7 +3232,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMorphName(
 
 /// 获取 Morph 权重（通过索引）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMorphWeight(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMorphWeight(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3250,7 +3250,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMorphWeight(
 
 /// 设置 Morph 权重（通过索引）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMorphWeight(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetMorphWeight(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3270,7 +3270,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetMorphWeight(
 
 /// 初始化 GPU UV Morph 数据
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitGpuUvMorphData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_InitGpuUvMorphData(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3284,7 +3284,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_InitGpuUvMorphData(
 
 /// 获取 UV Morph 数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetUvMorphCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetUvMorphCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3298,7 +3298,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetUvMorphCount(
 
 /// 获取 GPU UV Morph 偏移数据大小（字节）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuUvMorphOffsetsSize(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetGpuUvMorphOffsetsSize(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3312,7 +3312,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetGpuUvMorphOffsetsS
 
 /// 复制 GPU UV Morph 偏移数据到 ByteBuffer
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuUvMorphOffsetsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyGpuUvMorphOffsetsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3350,7 +3350,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuUvMorphOffsets
 
 /// 复制 GPU UV Morph 权重数据到 ByteBuffer
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuUvMorphWeightsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyGpuUvMorphWeightsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3393,7 +3393,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyGpuUvMorphWeights
 
 /// 获取材质 Morph 结果数量
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialMorphResultCount(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetMaterialMorphResultCount(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3413,7 +3413,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetMaterialMorphResul
 /// + add[同上布局] = 28
 /// 渲染时：final = base * mul + add
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyMaterialMorphResultsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyMaterialMorphResultsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3455,7 +3455,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyMaterialMorphResu
 
 /// 设置全局物理配置（Bullet3，实时调整）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPhysicsConfig(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetPhysicsConfig(
     _env: JNIEnv,
     _class: JClass,
     enabled: jboolean,
@@ -3500,7 +3500,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetPhysicsConfig(
 
 /// 设置第一人称模式（启用时自动隐藏头部子网格，禁用时恢复）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonMode(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetFirstPersonMode(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3515,7 +3515,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonMode(
 
 /// PZ first-person render policy, independent of material masks and camera override.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonPresentation(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetFirstPersonPresentation(
     _env: JNIEnv, _class: JClass, model: jlong, active: jboolean, hide_head: jboolean,
 ) {
     let models = MODELS.read().unwrap();
@@ -3526,7 +3526,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonPresent
 
 /// Match the camera orientation in model space while retaining the animated body pose.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonHeadTarget(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetFirstPersonHeadTarget(
     _env: JNIEnv, _class: JClass, model: jlong, hide_head: jboolean, neck_pitch: jfloat,
     bind_yaw: jfloat, x: jfloat, y: jfloat, z: jfloat, w: jfloat,
 ) {
@@ -3542,7 +3542,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetFirstPersonHeadTar
 
 /// 获取第一人称模式是否启用
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsFirstPersonMode(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsFirstPersonMode(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3562,7 +3562,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsFirstPersonMode(
 
 /// 获取头部骨骼的静态 Y 坐标（模型局部空间，用于相机高度计算）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetHeadBonePositionY(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetHeadBonePositionY(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3581,7 +3581,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetHeadBonePositionY(
 /// 如果传入的 out 数组长度 < 3 则不写入
 #[no_mangle]
 #[allow(unused_mut)]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetEyeBonePosition(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetEyeBonePosition(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3599,7 +3599,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetEyeBonePosition(
 /// 获取左右眼骨骼尾部的中点。尾部优先使用 PMX 骨骼的第一个子骨骼，
 /// 没有子骨骼时沿眼骨骼到模型中心的方向给出一个短的稳定回退。
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetEyeBoneTailMidpoint(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetEyeBoneTailMidpoint(
     mut env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3620,7 +3620,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetEyeBoneTailMidpoin
 /// 批量获取所有子网格的渲染元数据，消除 Java 侧逐子网格 JNI 调用
 /// 每子网格 20 字节：materialID(i32) + beginIndex(i32) + vertexCount(i32) + alpha(f32) + isVisible(u8) + bothFace(u8) + pad(2)
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_BatchGetSubMeshData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_BatchGetSubMeshData(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3651,7 +3651,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_BatchGetSubMeshData(
 
 /// 获取所有骨骼名称（JSON 数组格式）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneNames(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetBoneNames(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3679,7 +3679,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneNames(
 /// 获取 PMX 静态骨骼元数据（JSON 数组格式）。
 /// 这些数据只用于建立 PZ -> PMX 映射，不包含每帧姿态。
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneMetadata(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetBoneMetadata(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3723,7 +3723,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetBoneMetadata(
 /// 替换每帧外部骨骼加算旋转。quaternions 的布局为 [qx, qy, qz, qw]。
 /// 空数组会清除上一帧的加算姿态，避免旋转跨帧累积。
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBoneAdditiveRotationBatch(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetBoneAdditiveRotationBatch(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3773,7 +3773,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBoneAdditiveRotati
 
 /// 清除每帧外部骨骼加算旋转。
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ClearBoneAdditiveRotations(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ClearBoneAdditiveRotations(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3788,7 +3788,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ClearBoneAdditiveRota
 /// 替换每帧外部骨骼完整 QPS 加算。
 /// transforms 的布局为 [tx,ty,tz,qx,qy,qz,qw,sx,sy,sz]。
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBoneAdditiveTransformBatch(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetBoneAdditiveTransformBatch(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3836,7 +3836,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBoneAdditiveTransf
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ClearBoneAdditiveTransforms(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ClearBoneAdditiveTransforms(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3849,7 +3849,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ClearBoneAdditiveTran
 
 /// Replace grant exclusions for externally baked retarget transforms.
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBoneAdditiveGrantExclusions(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetBoneAdditiveGrantExclusions(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3870,7 +3870,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetBoneAdditiveGrantE
 /// 复制所有骨骼的实时世界位置到 ByteBuffer
 /// 每个骨骼 3 个 float (x, y, z)，共 boneCount * 12 字节
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyBonePositionsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyBonePositionsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3917,7 +3917,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyBonePositionsToBu
 /// 复制实时 UV 数据到 ByteBuffer（经过 UV Morph 变形后）
 /// 每个顶点 2 个 float (u, v)，共 vertexCount * 8 字节
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyRealtimeUVsToBuffer(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyRealtimeUVsToBuffer(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3962,7 +3962,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyRealtimeUVsToBuff
 
 /// 获取模型在 Rust 堆上的内存占用（字节）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetModelMemoryUsage(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetModelMemoryUsage(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -3982,7 +3982,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetModelMemoryUsage(
 
 /// 批量设置 VR 追踪数据（3 追踪点 × 7 float = 21）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVRTrackingData(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVRTrackingData(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -4004,7 +4004,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVRTrackingData(
 
 /// 启用/禁用 VR 模式
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ApplyVRTrackingInput(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ApplyVRTrackingInput(
     env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -4026,7 +4026,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ApplyVRTrackingInput(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVREnabled(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVREnabled(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -4041,7 +4041,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVREnabled(
 
 /// 设置 VR IK 参数
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVRIKParams(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVRIKParams(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -4056,7 +4056,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVRIKParams(
 
 /// 设置 VR 手部渲染模式（0=全身, 1=仅左手, 2=仅右手）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVRHandMode(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVRHandMode(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
@@ -4071,7 +4071,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_SetVRHandMode(
 
 /// 加载 VRM 模型
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelVRM(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadModelVRM(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -4094,7 +4094,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelVRM(
 
 /// 加载 FBX 模型（基于 ufbx，复用 VRM 运行时与统一 VRC-Toon 材质协议）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelFBX(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadModelFBX(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -4117,7 +4117,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelFBX(
 
 /// 加载 VRChat `.unitypackage` 模型（支持 Prefab 覆盖、lilToon/Poiyomi/MToon 材质、AlphaMask 与 VRCAvatarDescriptor）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelUnityPackage(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_LoadModelUnityPackage(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -4148,7 +4148,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_LoadModelUnityPackage
 
 /// 枚举 `.unitypackage` 中的候选角色 Prefab（返回 JSON 数组，供 UI 选择器与诊断使用）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ListUnityPackagePrefabs(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_ListUnityPackagePrefabs(
     mut env: JNIEnv,
     _class: JClass,
     filename: JString,
@@ -4177,7 +4177,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_ListUnityPackagePrefa
 
 /// 获取模型的 VRChat Avatar 3.0 菜单/换装/表情/滑块 JSON（非 `.unitypackage` 返回空串）
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRChatMenuJson(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetVRChatMenuJson(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -4193,7 +4193,7 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetVRChatMenuJson(
 
 /// 查询模型是否为 VRM 格式
 #[no_mangle]
-pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_IsVrmModel(
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsVrmModel(
     _env: JNIEnv,
     _class: JClass,
     model: jlong,
