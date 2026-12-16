@@ -69,6 +69,7 @@ pub struct ToonMaterialParams {
     // Outline
     pub use_outline: bool,
     pub outline_color: [f32; 3],
+    pub outline_alpha: f32,
     pub outline_width: f32, // relative multiplier on global outline width
     pub outline_width_mask: String,
 
@@ -131,9 +132,10 @@ impl Default for ToonMaterialParams {
             specular_power: 32.0,
             specular_strength: 0.0,
 
-            use_outline: true,
-            outline_color: [0.22, 0.17, 0.19],
-            outline_width: 1.0,
+            use_outline: false,
+            outline_color: [0.0, 0.0, 0.0],
+            outline_alpha: 0.0,
+            outline_width: 0.0,
             outline_width_mask: String::new(),
 
             as_unlit: 0.0,
@@ -198,6 +200,7 @@ impl ToonMaterialParams {
 
         m.insert("useOutline".into(), json!(self.use_outline));
         m.insert("outlineColor".into(), json!(self.outline_color));
+        m.insert("outlineAlpha".into(), json!(self.outline_alpha));
         m.insert("outlineWidth".into(), json!(self.outline_width));
         m.insert("outlineWidthMask".into(), json!(self.outline_width_mask));
 
@@ -280,17 +283,30 @@ impl ToonMaterialParams {
             p.specular_strength = 0.0;
         }
 
-        // PMX bit 4 (0x10) enables edge drawing; edge_scale scales outline width.
-        let pmx_edge_enabled = (mat.draw_flags & 0x10) != 0 && mat.edge_scale > 0.001 && mat.edge_color.w > 0.01;
-        p.use_outline = pmx_edge_enabled;
-        if pmx_edge_enabled {
+        // PMX bit 4 (0x10) enables edge drawing; edge_color (RGBA) and edge_scale
+        // are passed faithfully so runtime Material Morphs can still modulate edge_color.a
+        // or edge_scale on materials with HasEdge=1 while HasEdge=0 stays strictly disabled.
+        let pmx_has_edge = (mat.draw_flags & 0x10) != 0;
+        p.use_outline = pmx_has_edge;
+        if pmx_has_edge {
             p.outline_color = [
                 mat.edge_color.x.clamp(0.0, 1.0),
                 mat.edge_color.y.clamp(0.0, 1.0),
                 mat.edge_color.z.clamp(0.0, 1.0),
             ];
-            p.outline_width = mat.edge_scale.clamp(0.0, 3.0);
+            p.outline_alpha = if mat.edge_color.w.is_finite() {
+                mat.edge_color.w.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            p.outline_width = if mat.edge_scale.is_finite() {
+                mat.edge_scale.clamp(0.0, 5.0)
+            } else {
+                0.0
+            };
         } else {
+            p.outline_color = [0.0, 0.0, 0.0];
+            p.outline_alpha = 0.0;
             p.outline_width = 0.0;
         }
 
@@ -450,12 +466,35 @@ impl ToonMaterialParams {
                 }
             }
 
-            p.use_outline = mt.outline_width_factor > 0.0001;
+            let vrm0_outline_enabled = raw_vrm0
+                .get("floatProperties")
+                .and_then(|f| f.get("_OutlineWidthMode"))
+                .and_then(Value::as_f64)
+                .map(|m| m > 0.5)
+                .unwrap_or(true);
+            let vrm1_outline_enabled = raw_gltf
+                .get("extensions")
+                .and_then(|e| e.get("VRMC_materials_mtoon"))
+                .and_then(|m| m.get("outlineWidthMode"))
+                .and_then(Value::as_str)
+                .map(|mode| !mode.eq_ignore_ascii_case("none"))
+                .unwrap_or(true);
+            let outline_alpha = raw_vrm0
+                .get("vectorProperties")
+                .and_then(|v| v.get("_OutlineColor"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(3))
+                .and_then(Value::as_f64)
+                .map(|a| (a as f32).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+
+            p.use_outline = vrm0_outline_enabled && vrm1_outline_enabled && mt.outline_width_factor > 0.0001;
             p.outline_color = [
                 mt.outline_color_factor[0].clamp(0.0, 1.0),
                 mt.outline_color_factor[1].clamp(0.0, 1.0),
                 mt.outline_color_factor[2].clamp(0.0, 1.0),
             ];
+            p.outline_alpha = if p.use_outline { outline_alpha } else { 0.0 };
             p.outline_width = if p.use_outline {
                 (mt.outline_width_factor * 1.5).clamp(0.25, 2.5)
             } else {
@@ -466,5 +505,73 @@ impl ToonMaterialParams {
         }
 
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToonMaterialParams;
+    use crate::model::vrm_extensions::MtoonParams;
+    use crate::model::MmdMaterial;
+    use glam::Vec4;
+    use serde_json::json;
+
+    #[test]
+    fn from_pmx_preserves_has_edge_rgba_and_scale() {
+        let mut mat = MmdMaterial::default();
+        mat.draw_flags = 0x10;
+        mat.edge_color = Vec4::new(0.5, 0.25, 0.75, 0.5);
+        mat.edge_scale = 0.8;
+        let p = ToonMaterialParams::from_pmx(&mat, &[]);
+        assert!(p.use_outline);
+        assert_eq!(p.outline_color, [0.5, 0.25, 0.75]);
+        assert!((p.outline_alpha - 0.5).abs() < 1e-6);
+        assert!((p.outline_width - 0.8).abs() < 1e-6);
+
+        let v = p.to_json_value();
+        assert!((v["outlineAlpha"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+        let mut no_edge = mat.clone();
+        no_edge.draw_flags = 0;
+        let p_off = ToonMaterialParams::from_pmx(&no_edge, &[]);
+        assert!(!p_off.use_outline);
+        assert_eq!(p_off.outline_alpha, 0.0);
+        assert_eq!(p_off.outline_width, 0.0);
+
+        let mut zero_alpha = mat;
+        zero_alpha.edge_color.w = 0.0;
+        let p_zero = ToonMaterialParams::from_pmx(&zero_alpha, &[]);
+        assert!(p_zero.use_outline);
+        assert_eq!(p_zero.outline_alpha, 0.0);
+        assert!((p_zero.outline_width - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn from_vrm_obeys_outline_mode_and_plain_gltf_has_no_outline() {
+        let mat = MmdMaterial::default();
+        let mt = MtoonParams {
+            outline_color_factor: [0.3, 0.2, 0.1],
+            outline_width_factor: 0.5,
+            ..Default::default()
+        };
+        let vrm0_none = json!({
+            "floatProperties": { "_OutlineWidthMode": 0.0 },
+            "vectorProperties": { "_OutlineColor": [0.3, 0.2, 0.1, 0.7] }
+        });
+        let p_none = ToonMaterialParams::from_vrm(&mat, &json!({}), &vrm0_none, &[], &[], [1, 1, 2000, 0], Some(&mt));
+        assert!(!p_none.use_outline);
+        assert_eq!(p_none.outline_alpha, 0.0);
+
+        let vrm0_world = json!({
+            "floatProperties": { "_OutlineWidthMode": 1.0 },
+            "vectorProperties": { "_OutlineColor": [0.3, 0.2, 0.1, 0.7] }
+        });
+        let p_world = ToonMaterialParams::from_vrm(&mat, &json!({}), &vrm0_world, &[], &[], [1, 1, 2000, 0], Some(&mt));
+        assert!(p_world.use_outline);
+        assert!((p_world.outline_alpha - 0.7).abs() < 1e-6);
+
+        let p_gltf = ToonMaterialParams::from_vrm(&mat, &json!({}), &json!({}), &[], &[], [1, 1, 2000, 0], None);
+        assert!(!p_gltf.use_outline);
+        assert_eq!(p_gltf.outline_width, 0.0);
     }
 }

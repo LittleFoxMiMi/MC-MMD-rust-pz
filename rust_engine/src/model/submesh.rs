@@ -8,6 +8,7 @@ pub struct SubMesh {
     pub material_id: i32,
     pub node_name: String,
     pub default_visible: bool,
+    pub material_slot: usize,
 }
 
 impl SubMesh {
@@ -18,6 +19,7 @@ impl SubMesh {
             material_id,
             node_name: String::new(),
             default_visible: true,
+            material_slot: 0,
         }
     }
 
@@ -34,6 +36,25 @@ impl SubMesh {
             material_id,
             node_name,
             default_visible,
+            material_slot: 0,
+        }
+    }
+
+    pub fn with_node_and_slot(
+        begin_index: u32,
+        index_count: u32,
+        material_id: i32,
+        node_name: String,
+        default_visible: bool,
+        material_slot: usize,
+    ) -> Self {
+        Self {
+            begin_index,
+            index_count,
+            material_id,
+            node_name,
+            default_visible,
+            material_slot,
         }
     }
 }

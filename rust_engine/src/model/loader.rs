@@ -42,6 +42,7 @@ pub fn load_pmx<P: AsRef<Path>>(path: P) -> Result<MmdModel> {
 
     let mut vertices = Vec::new();
     let mut weights = Vec::new();
+    let mut vertex_edge_scales = Vec::new();
 
     while let Some(v) = vertex_reader
         .next::<DefaultConfig>()
@@ -56,6 +57,11 @@ pub fn load_pmx<P: AsRef<Path>>(path: P) -> Result<MmdModel> {
         });
 
         weights.push(convert_weight_deform(v.weight_deform));
+        vertex_edge_scales.push(if v.edge_scale.is_finite() {
+            v.edge_scale.clamp(0.0, 10.0)
+        } else {
+            1.0
+        });
     }
 
     // 读取面
@@ -209,6 +215,7 @@ pub fn load_pmx<P: AsRef<Path>>(path: P) -> Result<MmdModel> {
     model.vertices = vertices.into();
     model.indices = indices.into();
     model.weights = weights.into();
+    model.vertex_edge_scales = vertex_edge_scales.into();
     model.materials = materials.into();
     model.submeshes = submeshes.into();
     model.texture_paths = texture_paths.into();

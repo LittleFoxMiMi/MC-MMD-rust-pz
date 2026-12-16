@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::modular_avatar::{evaluate_mesh_cut_triangle_mask, MaMeshCutSpec};
 use super::runtime::MmdModel;
 use super::toon_material::ToonMaterialParams;
 use super::vrm_extensions::{
@@ -257,6 +258,258 @@ pub(crate) struct FbxSceneSummary {
     pub nodes: Vec<FbxNodeSummary>,
 }
 
+/// 外部附加网格（用于 Unity YAML `!u!43 Mesh` `.asset` 主网格，或 Prefab 挂载在骨骼上的道具网格）
+#[derive(Clone, Debug)]
+pub(crate) struct ExtraMeshInput {
+    pub node_index: usize,
+    pub node_name: String,
+    pub default_visible: bool,
+    pub geometry_to_world: Mat4,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    /// `(begin_index, index_count, optional external_materials index)`
+    pub parts: Vec<(u32, u32, Option<usize>)>,
+    /// Non-empty for skinned meshes: maps local skin bone index -> `nodes` index
+    pub skin_bones: Vec<usize>,
+    /// `geometry_to_bone` in RH meters (matches `skin_bones.len()`)
+    pub skin_bind_poses: Vec<Mat4>,
+    pub bone_indices: Vec<[u16; 4]>,
+    pub bone_weights: Vec<[f32; 4]>,
+    /// `(source_name, default_weight, deltas: (vertex_index, rh_pos_delta, rh_nrm_delta))`
+    pub blendshapes: Vec<(String, f32, Vec<(u32, [f32; 3], [f32; 3])>)>,
+}
+
+/// 从 Prefab 重建的节点输入（用于无主 FBX 的 Unity YAML Mesh 角色）
+#[derive(Clone, Debug)]
+pub(crate) struct PrefabNodeInput {
+    pub index: usize,
+    pub name: String,
+    pub parent: Option<usize>,
+    pub mesh_index: Option<usize>,
+    pub is_root: bool,
+    pub has_bone: bool,
+    pub node_to_world: Mat4,
+    pub geometry_to_world: Mat4,
+}
+
+/// 从外部道具/服装 `.fbx` 提取的网格片段（支持刚性挂骨 `MeshFilter` 及 `MergeArmature` 蒙皮服装 `SkinnedMeshRenderer`）
+#[derive(Clone, Debug)]
+pub(crate) struct ExtractedPropMesh {
+    pub node_name: String,
+    pub mesh_name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub parts: Vec<(u32, u32, i32)>,
+    /// Skinned cluster bone names (in source FBX) & geometry-to-bone bind poses (after baking `g2w`)
+    pub skin_bone_names: Vec<String>,
+    pub skin_bind_poses: Vec<Mat4>,
+    pub bone_indices: Vec<[u16; 4]>,
+    pub bone_weights: Vec<[f32; 4]>,
+    /// BlendShapes: `(name, default_weight_0_1, sparse deltas: (vert_idx, dp, dn))`
+    pub blendshapes: Vec<(String, f32, Vec<(u32, [f32; 3], [f32; 3])>)>,
+}
+
+/// 提取独立 `.fbx` 道具/服装文件中的所有网格（在 RH 米单位局部空间，支持刚性挂骨与蒙皮重映射）
+pub(crate) fn extract_prop_fbx_meshes(path: &Path) -> Result<Vec<ExtractedPropMesh>> {
+    let scene = BridgeScene::load(path)?;
+    let node_count = unsafe { ufbx_bridge_node_count(scene.ptr) };
+    let mut node_names: Vec<String> = Vec::with_capacity(node_count);
+    for i in 0..node_count {
+        let mut info = unsafe { std::mem::zeroed::<UfbxNodeInfo>() };
+        if unsafe { ufbx_bridge_get_node(scene.ptr, i, &mut info) } != 0 {
+            node_names.push(info.name.as_string());
+        } else {
+            node_names.push(String::new());
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..node_count {
+        let mut info = unsafe { std::mem::zeroed::<UfbxNodeInfo>() };
+        if unsafe { ufbx_bridge_get_node(scene.ptr, i, &mut info) } == 0 {
+            continue;
+        }
+        if info.mesh_index < 0 {
+            continue;
+        }
+        let mut raw_mesh = unsafe { std::mem::zeroed::<UfbxMeshData>() };
+        if unsafe { ufbx_bridge_extract_node_mesh(scene.ptr, i, &mut raw_mesh) } == 0 {
+            continue;
+        }
+        let mesh = BridgeMesh { raw: raw_mesh };
+        if mesh.raw.vertex_count == 0 || mesh.raw.index_count == 0 {
+            continue;
+        }
+        let raw_verts = unsafe {
+            std::slice::from_raw_parts(mesh.raw.vertices, mesh.raw.vertex_count as usize)
+        };
+        let raw_indices = unsafe {
+            std::slice::from_raw_parts(mesh.raw.indices, mesh.raw.index_count as usize)
+        };
+        let raw_parts = unsafe {
+            std::slice::from_raw_parts(mesh.raw.parts, mesh.raw.part_count as usize)
+        };
+        let g2w = Mat4::from_cols_array(&info.geometry_to_world);
+        let inv_g2w = if g2w.determinant().abs() > 1e-12 {
+            g2w.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+        let flip_winding = g2w.determinant() < 0.0;
+        let normal_mat = if g2w.determinant().abs() > 1e-12 {
+            inv_g2w.transpose()
+        } else {
+            Mat4::IDENTITY
+        };
+        let mut positions = Vec::with_capacity(raw_verts.len());
+        let mut normals = Vec::with_capacity(raw_verts.len());
+        let mut uvs = Vec::with_capacity(raw_verts.len());
+        let mut bone_indices = Vec::new();
+        let mut bone_weights = Vec::new();
+        let has_skin = mesh.raw.cluster_count > 0 && !mesh.raw.clusters.is_null();
+        if has_skin {
+            bone_indices.reserve(raw_verts.len());
+            bone_weights.reserve(raw_verts.len());
+        }
+        let mut cp_to_verts: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (vi, rv) in raw_verts.iter().enumerate() {
+            positions.push(g2w.transform_point3(Vec3::from_array(rv.position)).to_array());
+            normals.push(
+                normal_mat
+                    .transform_vector3(Vec3::from_array(rv.normal))
+                    .normalize_or_zero()
+                    .to_array(),
+            );
+            uvs.push(rv.uv);
+            if has_skin {
+                bone_indices.push(rv.joints);
+                bone_weights.push(rv.weights);
+            }
+            cp_to_verts.entry(rv.control_point).or_default().push(vi as u32);
+        }
+        let mut skin_bone_names = Vec::new();
+        let mut skin_bind_poses = Vec::new();
+        if has_skin {
+            let raw_clusters = unsafe {
+                std::slice::from_raw_parts(mesh.raw.clusters, mesh.raw.cluster_count as usize)
+            };
+            skin_bone_names.reserve(raw_clusters.len());
+            skin_bind_poses.reserve(raw_clusters.len());
+            for cl in raw_clusters {
+                let bname = if cl.bone_node_index >= 0 && (cl.bone_node_index as usize) < node_names.len() {
+                    node_names[cl.bone_node_index as usize].clone()
+                } else {
+                    String::new()
+                };
+                // Positions are already baked by `g2w`, so `baked_pos -> bone` is `geometry_to_bone * inv(g2w)`.
+                let g2b = Mat4::from_cols_array(&cl.geometry_to_bone) * inv_g2w;
+                skin_bone_names.push(bname);
+                skin_bind_poses.push(g2b);
+            }
+        }
+        let mut blendshapes = Vec::new();
+        if mesh.raw.blend_channel_count > 0 && !mesh.raw.blend_channels.is_null() {
+            let channels = unsafe {
+                std::slice::from_raw_parts(
+                    mesh.raw.blend_channels,
+                    mesh.raw.blend_channel_count as usize,
+                )
+            };
+            for (ci, ch) in channels.iter().enumerate() {
+                if ch.offset_count == 0
+                    || ch.offset_control_points.is_null()
+                    || ch.position_offsets.is_null()
+                {
+                    continue;
+                }
+                let cps = unsafe {
+                    std::slice::from_raw_parts(ch.offset_control_points, ch.offset_count as usize)
+                };
+                let pos_off = unsafe {
+                    std::slice::from_raw_parts(ch.position_offsets, ch.offset_count as usize * 3)
+                };
+                let nrm_off = if !ch.normal_offsets.is_null() {
+                    Some(unsafe {
+                        std::slice::from_raw_parts(ch.normal_offsets, ch.offset_count as usize * 3)
+                    })
+                } else {
+                    None
+                };
+                let mut deltas = Vec::new();
+                for k in 0..cps.len() {
+                    let Some(vs) = cp_to_verts.get(&cps[k]) else {
+                        continue;
+                    };
+                    let dp = g2w
+                        .transform_vector3(Vec3::new(
+                            pos_off[k * 3],
+                            pos_off[k * 3 + 1],
+                            pos_off[k * 3 + 2],
+                        ))
+                        .to_array();
+                    let dn = nrm_off
+                        .map(|no| {
+                            normal_mat
+                                .transform_vector3(Vec3::new(
+                                    no[k * 3],
+                                    no[k * 3 + 1],
+                                    no[k * 3 + 2],
+                                ))
+                                .to_array()
+                        })
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    if dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2] > 1e-12 {
+                        for &vi in vs {
+                            deltas.push((vi, dp, dn));
+                        }
+                    }
+                }
+                if !deltas.is_empty() {
+                    let cname = ch.name.as_string();
+                    let sname = if cname.is_empty() {
+                        format!("morph_{}", ci)
+                    } else {
+                        cname
+                    };
+                    blendshapes.push((sname, ch.default_weight.clamp(0.0, 1.0), deltas));
+                }
+            }
+        }
+        let mut indices = Vec::with_capacity(raw_indices.len());
+        if flip_winding {
+            for tri in raw_indices.chunks_exact(3) {
+                indices.push(tri[0]);
+                indices.push(tri[2]);
+                indices.push(tri[1]);
+            }
+        } else {
+            indices.extend_from_slice(raw_indices);
+        }
+        let parts = raw_parts
+            .iter()
+            .map(|p| (p.begin_index, p.index_count, p.material_index))
+            .collect();
+        out.push(ExtractedPropMesh {
+            node_name: info.name.as_string(),
+            mesh_name: mesh.raw.name.as_string(),
+            positions,
+            normals,
+            uvs,
+            indices,
+            parts,
+            skin_bone_names,
+            skin_bind_poses,
+            bone_indices,
+            bone_weights,
+            blendshapes,
+        });
+    }
+    Ok(out)
+}
+
 /// 可选覆盖项（供独立 `.fbx` 与 `.unitypackage` 共用）
 #[derive(Clone, Debug, Default)]
 pub struct FbxLoadOptions {
@@ -268,6 +521,16 @@ pub struct FbxLoadOptions {
     pub keep_inactive_nodes: HashSet<String>,
     /// 外部默认形态键覆盖（node_name -> (blendshape_index -> weight 0..1)）
     pub blendshape_overrides: HashMap<String, HashMap<usize, f32>>,
+    /// 按形态键名覆盖默认权重（供 Modular Avatar `ShapeChanger` / `BlendshapeSync` 静态默认值使用）
+    pub blendshape_name_overrides: HashMap<String, HashMap<String, f32>>,
+    /// 骨骼局部非传播缩放（供 Modular Avatar `ScaleAdjuster` 使用：bone_name -> [sx, sy, sz]）
+    pub bone_scale_adjusters: HashMap<String, [f32; 3]>,
+    /// 静态网格裁剪规格（供 Modular Avatar `MeshCutter` / `ShapeChanger(Delete)` 使用）
+    pub(crate) static_mesh_cuts: Vec<MaMeshCutSpec>,
+    /// 动态（菜单开关控制）网格裁剪规格：`(cut_tag_node_name, default_visible, spec)`
+    pub(crate) dynamic_mesh_cuts: Vec<(String, bool, MaMeshCutSpec)>,
+    /// 已提取资产路径表（供 `VertexFilterByMask` 采样遮罩贴图）
+    pub(crate) extracted_asset_paths: HashMap<String, PathBuf>,
     /// 外部自定义材质协议覆盖（按 FBX 材质槽覆盖）
     pub toon_material_overrides: Option<Vec<ToonMaterialParams>>,
     /// 外部完整材质表（Unity `.mat`）
@@ -282,6 +545,8 @@ pub struct FbxLoadOptions {
     pub model_name_override: Option<String>,
     /// 外部预构建的 VrmExtensions（如 PhysBone→SpringBone、RotationConstraint、ViewPosition）
     pub extensions_override: Option<VrmExtensions>,
+    /// 附加在 Prefab 骨骼节点上的外部网格（如独立 `.fbx` 道具或 `.asset` 网格）
+    pub(crate) extra_meshes: Vec<ExtraMeshInput>,
 }
 
 struct ParsedNode {
@@ -421,7 +686,7 @@ where
             cutoff_bits,
         ]);
         let mut draw_flags: u8 = if ext.double_sided { 0x01 } else { 0x00 };
-        if ext.toon.use_outline && ext.toon.outline_width > 0.001 {
+        if ext.toon.use_outline && ext.toon.outline_width > 0.001 && ext.toon.outline_alpha > 0.01 {
             draw_flags |= 0x10;
         }
         let diffuse = Vec4::new(
@@ -445,7 +710,7 @@ where
                 0.0
             },
             ambient,
-            edge_color: Vec4::new(oc[0], oc[1], oc[2], 1.0),
+            edge_color: Vec4::new(oc[0], oc[1], oc[2], ext.toon.outline_alpha.clamp(0.0, 1.0)),
             edge_scale: ext.toon.outline_width,
             texture_index: base_tex_idx,
             environment_index: -1,
@@ -547,7 +812,12 @@ where
                     node.index
                 };
                 let g2b = Mat4::from_cols_array(&cl.geometry_to_bone);
-                let bind = basis * nodes[bone_node].node_to_world * g2b * inv_transform;
+                let scale_mat = options
+                    .bone_scale_adjusters
+                    .get(&nodes[bone_node].name)
+                    .map(|&s| Mat4::from_scale(Vec3::from_array(s)))
+                    .unwrap_or(Mat4::IDENTITY);
+                let bind = basis * nodes[bone_node].node_to_world * scale_mat * g2b * inv_transform;
                 cb.push((bone_node + vrm_skeleton::VIRTUAL_BONE_COUNT) as i32);
                 bm.push(if bind.is_finite() { bind } else { Mat4::IDENTITY });
             }
@@ -657,12 +927,13 @@ where
                     materials.len() as i32
                 }
             };
-            submeshes.push(SubMesh::with_node(
+            submeshes.push(SubMesh::with_node_and_slot(
                 index_base as u32 + part.begin_index,
                 part.index_count,
                 mat_id,
                 node.name.clone(),
                 default_visible,
+                slot_idx,
             ));
         }
 
@@ -742,8 +1013,11 @@ where
                     continue;
                 }
 
-                let default_weight = node_bs_overrides
-                    .and_then(|m| m.get(&ci).copied())
+                let default_weight = options
+                    .blendshape_name_overrides
+                    .get(&node.name)
+                    .and_then(|m| m.get(&source_name).copied())
+                    .or_else(|| node_bs_overrides.and_then(|m| m.get(&ci).copied()))
                     .unwrap_or(ch.default_weight)
                     .clamp(0.0, 1.0);
 
@@ -760,6 +1034,40 @@ where
                 });
             }
         }
+    }
+
+    // 6b. 合并 Prefab 附加的外部网格（如挂在骨骼上的独立道具 FBX 或 .asset 网格）
+    for (extra_mi, extra) in options.extra_meshes.iter().enumerate() {
+        append_extra_mesh(
+            extra,
+            extra_mi + 10000,
+            &nodes,
+            basis,
+            &options,
+            &ext_to_runtime_mat,
+            materials.len(),
+            &mut vertices,
+            &mut indices,
+            &mut weights,
+            &mut submeshes,
+            &mut morph_targets,
+            &mut skin_count,
+            &mut needs_fallback_material,
+        );
+    }
+
+    if !options.static_mesh_cuts.is_empty() || !options.dynamic_mesh_cuts.is_empty() {
+        apply_mesh_cuts(
+            &options.static_mesh_cuts,
+            &options.dynamic_mesh_cuts,
+            &nodes,
+            &vertices,
+            &weights,
+            &mut indices,
+            &mut submeshes,
+            &morph_targets,
+            &options.extracted_asset_paths,
+        );
     }
 
     if vertices.is_empty() || indices.is_empty() {
@@ -888,6 +1196,686 @@ where
     );
 
     Ok(model)
+}
+
+/// 从 Prefab 节点树与已解析网格列表（Unity YAML `!u!43 Mesh` `.asset` 及挂骨道具网格）构建完整 `MmdModel`
+pub(crate) fn build_model_from_prefab_scene(
+    prefab_nodes: Vec<PrefabNodeInput>,
+    meshes: Vec<ExtraMeshInput>,
+    options: &FbxLoadOptions,
+    display_name: &str,
+) -> Result<MmdModel> {
+    if prefab_nodes.is_empty() {
+        return Err(MmdError::UnityPackageParse("Prefab 不包含有效节点".into()));
+    }
+    let nodes: Vec<ParsedNode> = prefab_nodes
+        .into_iter()
+        .map(|n| ParsedNode {
+            index: n.index,
+            name: n.name,
+            parent: n.parent,
+            mesh_index: n.mesh_index,
+            is_root: n.is_root,
+            has_bone: n.has_bone,
+            node_to_world: n.node_to_world,
+            geometry_to_world: n.geometry_to_world,
+        })
+        .collect();
+
+    let humanoid = build_humanoid_mapping(&nodes, &options.humanoid_bone_overrides);
+    let basis = detect_facing_basis(&nodes, &humanoid);
+    let bone_manager = build_skeleton(&nodes, &humanoid, basis);
+
+    let mut texture_paths: Vec<String> = Vec::new();
+    let mut materials = Vec::with_capacity(options.external_materials.len().max(1));
+    let mut toon_materials = Vec::with_capacity(options.external_materials.len().max(1));
+    let mut render_states = Vec::with_capacity(options.external_materials.len().max(1) * 4);
+    let mut ext_to_runtime_mat: Vec<i32> = Vec::with_capacity(options.external_materials.len());
+
+    for ext in &options.external_materials {
+        let base_tex_idx = if !ext.base_tex_path.is_empty() {
+            intern_texture_path(&mut texture_paths, ext.base_tex_path.clone())
+        } else {
+            -1
+        };
+        let cutoff_bits = if ext.alpha_mode == 2 {
+            ext.alpha_cutoff.to_bits() as i32
+        } else {
+            0
+        };
+        render_states.extend_from_slice(&[
+            ext.alpha_mode,
+            i32::from(ext.z_write),
+            ext.render_queue,
+            cutoff_bits,
+        ]);
+        let mut draw_flags: u8 = if ext.double_sided { 0x01 } else { 0x00 };
+        if ext.toon.use_outline && ext.toon.outline_width > 0.001 && ext.toon.outline_alpha > 0.01 {
+            draw_flags |= 0x10;
+        }
+        let diffuse = Vec4::new(
+            ext.base_color[0].clamp(0.0, 1.0),
+            ext.base_color[1].clamp(0.0, 1.0),
+            ext.base_color[2].clamp(0.0, 1.0),
+            ext.base_color[3].clamp(0.0, 1.0),
+        );
+        let ambient = Vec3::new(diffuse.x * 0.4, diffuse.y * 0.4, diffuse.z * 0.4);
+        let oc = ext.toon.outline_color;
+        let idx = materials.len() as i32;
+        materials.push(MmdMaterial {
+            name: ext.name.clone(),
+            diffuse,
+            specular: Vec3::from_array(ext.toon.specular_color),
+            specular_strength: if ext.toon.specular_strength > 0.001 {
+                ext.toon.specular_power
+            } else {
+                0.0
+            },
+            ambient,
+            edge_color: Vec4::new(oc[0], oc[1], oc[2], ext.toon.outline_alpha.clamp(0.0, 1.0)),
+            edge_scale: ext.toon.outline_width,
+            texture_index: base_tex_idx,
+            environment_index: -1,
+            environment_blend_mode: 0,
+            toon_index: -1,
+            draw_flags,
+        });
+        toon_materials.push(ext.toon.clone());
+        ext_to_runtime_mat.push(idx);
+    }
+
+    let mut vertices: Vec<RuntimeVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut weights: Vec<VertexWeight> = Vec::new();
+    let mut submeshes: Vec<SubMesh> = Vec::new();
+    let mut morph_targets: Vec<MorphTargetData> = Vec::new();
+    let mut skin_count = 0usize;
+    let mut needs_fallback_material = false;
+
+    for (mi, mesh) in meshes.iter().enumerate() {
+        append_extra_mesh(
+            mesh,
+            mi,
+            &nodes,
+            basis,
+            options,
+            &ext_to_runtime_mat,
+            materials.len(),
+            &mut vertices,
+            &mut indices,
+            &mut weights,
+            &mut submeshes,
+            &mut morph_targets,
+            &mut skin_count,
+            &mut needs_fallback_material,
+        );
+    }
+
+    if !options.static_mesh_cuts.is_empty() || !options.dynamic_mesh_cuts.is_empty() {
+        apply_mesh_cuts(
+            &options.static_mesh_cuts,
+            &options.dynamic_mesh_cuts,
+            &nodes,
+            &vertices,
+            &weights,
+            &mut indices,
+            &mut submeshes,
+            &morph_targets,
+            &options.extracted_asset_paths,
+        );
+    }
+
+    if vertices.is_empty() || indices.is_empty() {
+        return Err(MmdError::UnityPackageParse(
+            "Prefab 中未包含有效可渲染网格".into(),
+        ));
+    }
+
+    if needs_fallback_material || materials.is_empty() {
+        materials.push(MmdMaterial::default());
+        render_states.extend_from_slice(&[1, 1, 2000, 0]);
+        toon_materials.push(ToonMaterialParams::default());
+    }
+
+    let mut vrm_ext = match options.extensions_override.clone() {
+        Some(ext) => remap_fbx_extensions_to_runtime_bones(ext, &nodes, basis),
+        None => VrmExtensions {
+            version: VrmVersion::V1_0,
+            humanoid: HumanoidMapping::default(),
+            expressions: VrmExpressions::default(),
+            mtoon_materials: Vec::new(),
+            spring_bones: super::vrm_extensions::SpringBoneData::default(),
+            first_person: super::vrm_extensions::FirstPersonConfig::default(),
+            look_at: None,
+            node_constraints: Vec::new(),
+        },
+    };
+    vrm_ext.version = VrmVersion::V1_0;
+    vrm_ext.humanoid = humanoid.clone();
+    if vrm_ext.expressions.map.is_empty() {
+        vrm_ext.expressions = if let Some(ref hints) = options.vrc_avatar_hints {
+            build_vrc_expressions_with_hints(&nodes, &morph_targets, hints)
+        } else {
+            infer_vrc_expressions(&morph_targets)
+        };
+    }
+
+    let morph_manager = vrm_morph::convert_morph_targets(
+        &morph_targets,
+        &vrm_ext.expressions,
+        vertices.len(),
+        materials.len(),
+    );
+
+    let toon_materials_json = ToonMaterialParams::serialize_list(&toon_materials);
+
+    let metadata = serde_json::json!({
+        "format": "pz-unitypackage-v1",
+        "meshSource": "unity-yaml-mesh",
+        "originalUnitMeters": 1.0,
+        "runtime": {
+            "nodes": nodes.len(),
+            "skins": skin_count,
+            "humanoidBones": humanoid.map.len(),
+            "colliders": vrm_ext.spring_bones.colliders.len(),
+            "springs": vrm_ext.spring_bones.springs.len(),
+            "morphTargets": morph_targets.len(),
+        },
+        "texturePaths": texture_paths,
+        "toonMaterials": serde_json::from_str::<serde_json::Value>(&toon_materials_json).unwrap_or(serde_json::Value::Null),
+    })
+    .to_string();
+
+    let update_positions: Vec<Vec3> = vertices.iter().map(|v| v.position).collect();
+    let update_normals: Vec<Vec3> = vertices.iter().map(|v| v.normal).collect();
+    let update_uvs: Vec<Vec2> = vertices.iter().map(|v| v.uv).collect();
+
+    let mut model = MmdModel::new();
+    model.name = display_name.to_string();
+    model.vrm_metadata = metadata;
+    model.toon_materials_json = toon_materials_json;
+    model.vrm_material_render_states = render_states;
+    model.set_vrm(true);
+    model.vertices = vertices.into();
+    model.indices = indices.into();
+    model.weights = weights.into();
+    model.materials = materials.into();
+    model.submeshes = submeshes.into();
+    model.texture_paths = texture_paths.into();
+    model.rigid_bodies = Vec::new().into();
+    model.joints = Vec::new().into();
+    model.update_positions = update_positions;
+    model.update_normals = update_normals;
+    model.update_uvs = update_uvs;
+    model.bone_manager = bone_manager;
+    model.morph_manager = morph_manager;
+
+    model.morph_manager.set_material_count(model.materials.len());
+    model.morph_manager.set_vertex_count(model.vertices.len());
+    model.init_material_visibility();
+    model.initialize_animation();
+    for (i, target) in morph_targets.iter().enumerate() {
+        model.morph_manager.set_morph_weight(i, target.default_weight);
+    }
+    model.vrm_expression_morphs = vrm_ext
+        .expressions
+        .map
+        .keys()
+        .filter_map(|n| model.morph_manager.find_morph_by_name(vrm_morph::vrm_expression_to_mmd(n)))
+        .collect();
+    model.tick_animation(0.0);
+    model.initialize_vrm_runtime(vrm_ext);
+
+    log::info!(
+        "Unity Prefab/Mesh 加载完成: {} (顶点:{}, 面:{}, 材质:{}, 骨骼:{}, 人形:{}, 形态键:{}, 纹理:{})",
+        model.name,
+        model.vertex_count(),
+        model.index_count() / 3,
+        model.material_count(),
+        model.bone_manager.bone_count(),
+        humanoid.map.len(),
+        model.morph_manager.morph_count(),
+        model.texture_paths.len(),
+    );
+
+    Ok(model)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_extra_mesh(
+    extra: &ExtraMeshInput,
+    mesh_id: usize,
+    nodes: &[ParsedNode],
+    basis: Mat4,
+    options: &FbxLoadOptions,
+    ext_to_runtime_mat: &[i32],
+    fallback_mat_id: usize,
+    vertices: &mut Vec<RuntimeVertex>,
+    indices: &mut Vec<u32>,
+    weights: &mut Vec<VertexWeight>,
+    submeshes: &mut Vec<SubMesh>,
+    morph_targets: &mut Vec<MorphTargetData>,
+    skin_count: &mut usize,
+    needs_fallback_material: &mut bool,
+) {
+    if extra.positions.is_empty() || extra.indices.is_empty() {
+        return;
+    }
+    let transform = basis * extra.geometry_to_world;
+    if transform.determinant().abs() < 1e-12 {
+        return;
+    }
+    let normal_transform = transform.inverse().transpose();
+    let flip_winding = transform.determinant() < 0.0;
+
+    let has_skin = !extra.skin_bones.is_empty()
+        && extra.bone_indices.len() == extra.positions.len()
+        && extra.bone_weights.len() == extra.positions.len();
+
+    let (cluster_bones, binds): (Vec<i32>, Arc<Vec<Mat4>>) = if has_skin {
+        *skin_count += 1;
+        let inv_transform = transform.inverse();
+        let mut cb = Vec::with_capacity(extra.skin_bones.len());
+        let mut bm = Vec::with_capacity(extra.skin_bones.len());
+        for (bi, &bone_node) in extra.skin_bones.iter().enumerate() {
+            let safe_node = if bone_node < nodes.len() {
+                bone_node
+            } else {
+                extra.node_index.min(nodes.len().saturating_sub(1))
+            };
+            let g2b = extra
+                .skin_bind_poses
+                .get(bi)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let scale_mat = options
+                .bone_scale_adjusters
+                .get(&nodes[safe_node].name)
+                .map(|&s| Mat4::from_scale(Vec3::from_array(s)))
+                .unwrap_or(Mat4::IDENTITY);
+            let bind = basis * nodes[safe_node].node_to_world * scale_mat * g2b * inv_transform;
+            cb.push((safe_node + vrm_skeleton::VIRTUAL_BONE_COUNT) as i32);
+            bm.push(if bind.is_finite() { bind } else { Mat4::IDENTITY });
+        }
+        (cb, Arc::new(bm))
+    } else {
+        (Vec::new(), Arc::new(Vec::new()))
+    };
+
+    let vertex_offset = vertices.len();
+    let vcount = extra.positions.len();
+    let mut raw_normals_len = Vec::with_capacity(vcount);
+    let fallback_bone = (extra.node_index.min(nodes.len().saturating_sub(1))
+        + vrm_skeleton::VIRTUAL_BONE_COUNT) as i32;
+
+    for vi in 0..vcount {
+        let pos = transform.transform_point3(Vec3::from_array(extra.positions[vi]));
+        let raw_n = extra.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]);
+        let n_transformed = normal_transform.transform_vector3(Vec3::from_array(raw_n));
+        raw_normals_len.push(n_transformed.length().max(1e-8));
+        let uv = extra.uvs.get(vi).copied().unwrap_or([0.0, 0.0]);
+        vertices.push(RuntimeVertex {
+            position: pos,
+            normal: n_transformed.normalize_or_zero(),
+            uv: Vec2::new(uv[0], uv[1]),
+        });
+
+        if has_skin {
+            let j = extra.bone_indices[vi];
+            let mut bones = [fallback_bone; 4];
+            for k in 0..4 {
+                if let Some(&rb) = cluster_bones.get(j[k] as usize) {
+                    bones[k] = rb;
+                }
+            }
+            weights.push(VertexWeight::VrmBdef4 {
+                bones,
+                weights: extra.bone_weights[vi],
+                joints: j,
+                binds: binds.clone(),
+            });
+        } else {
+            weights.push(VertexWeight::Bdef1 {
+                bone: fallback_bone,
+            });
+        }
+    }
+
+    let index_base = indices.len();
+    if flip_winding {
+        for tri in extra.indices.chunks_exact(3) {
+            indices.push(tri[0] + vertex_offset as u32);
+            indices.push(tri[2] + vertex_offset as u32);
+            indices.push(tri[1] + vertex_offset as u32);
+        }
+    } else {
+        for &ix in &extra.indices {
+            indices.push(ix + vertex_offset as u32);
+        }
+    }
+
+    for (slot_idx, &(begin_index, index_count, ext_mat_opt)) in extra.parts.iter().enumerate() {
+        if index_count == 0 {
+            continue;
+        }
+        let resolved_mat = ext_mat_opt.and_then(|ei| ext_to_runtime_mat.get(ei).copied());
+        let mat_id = match resolved_mat {
+            Some(id) if id >= 0 => id,
+            _ => {
+                *needs_fallback_material = true;
+                fallback_mat_id as i32
+            }
+        };
+        submeshes.push(SubMesh::with_node_and_slot(
+            index_base as u32 + begin_index,
+            index_count,
+            mat_id,
+            extra.node_name.clone(),
+            extra.default_visible,
+            slot_idx,
+        ));
+    }
+
+    for (ci, (source_name, default_weight, deltas)) in extra.blendshapes.iter().enumerate() {
+        if deltas.is_empty() {
+            continue;
+        }
+        let mut pos_vec = vec![Vec3::ZERO; vcount];
+        let mut nrm_vec: Vec<Vec3> = Vec::new();
+        let mut any_nonzero = false;
+
+        for &(vi, dp_arr, dn_arr) in deltas {
+            let lv = vi as usize;
+            if lv >= vcount {
+                continue;
+            }
+            let dp = transform.transform_vector3(Vec3::from_array(dp_arr));
+            if dp.length_squared() > 1e-12 {
+                any_nonzero = true;
+                pos_vec[lv] = dp;
+            }
+            if dn_arr[0] != 0.0 || dn_arr[1] != 0.0 || dn_arr[2] != 0.0 {
+                let dn_raw = normal_transform.transform_vector3(Vec3::from_array(dn_arr));
+                if dn_raw.length_squared() > 1e-12 {
+                    if nrm_vec.is_empty() {
+                        nrm_vec = vec![Vec3::ZERO; vcount];
+                    }
+                    nrm_vec[lv] = dn_raw / raw_normals_len[lv];
+                }
+            }
+        }
+        if !any_nonzero {
+            continue;
+        }
+        let clean_name = if source_name.is_empty() {
+            format!("morph_{}", ci)
+        } else {
+            source_name.clone()
+        };
+        let final_weight = options
+            .blendshape_name_overrides
+            .get(&extra.node_name)
+            .and_then(|m| m.get(&clean_name).copied())
+            .unwrap_or(*default_weight)
+            .clamp(0.0, 1.0);
+        morph_targets.push(MorphTargetData {
+            name: format!("{} [{}]", clean_name, extra.node_name),
+            source_name: clean_name,
+            node: extra.node_index,
+            mesh: mesh_id,
+            target: ci,
+            vertex_offset,
+            default_weight: final_weight,
+            position_offsets: pos_vec,
+            normal_offsets: nrm_vec,
+        });
+    }
+}
+
+/// Apply Modular Avatar static & dynamic (menu-toggled) `MeshCutter` / `ShapeChanger(Delete)`
+/// triangle filtering directly onto the assembled index buffer while preserving vertex indices,
+/// skinning weights, and morph targets.
+#[allow(clippy::too_many_arguments)]
+fn apply_mesh_cuts(
+    static_cuts: &[MaMeshCutSpec],
+    dynamic_cuts: &[(String, bool, MaMeshCutSpec)],
+    nodes: &[ParsedNode],
+    vertices: &[RuntimeVertex],
+    weights: &[VertexWeight],
+    indices: &mut Vec<u32>,
+    submeshes: &mut Vec<SubMesh>,
+    morph_targets: &[MorphTargetData],
+    extracted_asset_paths: &HashMap<String, PathBuf>,
+) {
+    if (static_cuts.is_empty() && dynamic_cuts.is_empty())
+        || submeshes.is_empty()
+        || indices.is_empty()
+    {
+        return;
+    }
+
+    let positions: Vec<Vec3> = vertices.iter().map(|v| v.position).collect();
+    let uvs: Vec<Vec2> = vertices.iter().map(|v| v.uv).collect();
+    let bone_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+
+    let mut all_bone_indices: Vec<[u16; 4]> = Vec::with_capacity(weights.len());
+    let mut all_bone_weights: Vec<[f32; 4]> = Vec::with_capacity(weights.len());
+    let skin_bones: Vec<usize> = (0..nodes.len()).collect();
+    for w in weights {
+        match w {
+            VertexWeight::VrmBdef4 { bones, weights, .. } => {
+                let mut bi = [0u16; 4];
+                for k in 0..4 {
+                    let ni = (bones[k] - vrm_skeleton::VIRTUAL_BONE_COUNT as i32)
+                        .clamp(0, nodes.len().saturating_sub(1) as i32)
+                        as u16;
+                    bi[k] = ni;
+                }
+                all_bone_indices.push(bi);
+                all_bone_weights.push(*weights);
+            }
+            VertexWeight::Bdef1 { bone } => {
+                let ni = (*bone - vrm_skeleton::VIRTUAL_BONE_COUNT as i32)
+                    .clamp(0, nodes.len().saturating_sub(1) as i32) as u16;
+                all_bone_indices.push([ni, 0, 0, 0]);
+                all_bone_weights.push([1.0, 0.0, 0.0, 0.0]);
+            }
+            _ => {
+                all_bone_indices.push([0; 4]);
+                all_bone_weights.push([0.0; 4]);
+            }
+        }
+    }
+
+    // Collect every unique target node referenced by either static or dynamic cuts
+    let mut target_nodes: HashSet<&str> = HashSet::new();
+    for c in static_cuts {
+        target_nodes.insert(c.target_node_name.as_str());
+    }
+    for (_, _, c) in dynamic_cuts {
+        target_nodes.insert(c.target_node_name.as_str());
+    }
+
+    let mut tri_removed = vec![false; indices.len() / 3];
+    // For dynamic cuts: map global triangle index -> dynamic cut index (last wins if overlapping)
+    let mut tri_dynamic_group: Vec<Option<usize>> = vec![None; indices.len() / 3];
+    let mut touched_any = false;
+
+    for target_node in target_nodes {
+        let mut node_blendshapes: Vec<(String, f32, Vec<(u32, Vec3)>)> = Vec::new();
+        for mt in morph_targets {
+            let suffix = format!(" [{}]", target_node);
+            if !mt.name.ends_with(&suffix) {
+                continue;
+            }
+            let mut deltas = Vec::new();
+            for (lv, &dp) in mt.position_offsets.iter().enumerate() {
+                if dp.length_squared() > 1e-12 {
+                    deltas.push(((mt.vertex_offset + lv) as u32, dp));
+                }
+            }
+            if !deltas.is_empty() {
+                node_blendshapes.push((mt.source_name.clone(), mt.default_weight, deltas));
+            }
+        }
+
+        let mut node_submesh_indices: Vec<u32> = Vec::new();
+        let mut node_tri_to_global_tri: Vec<usize> = Vec::new();
+        let mut max_slot = 0usize;
+        for sm in submeshes.iter() {
+            if sm.node_name == target_node {
+                max_slot = max_slot.max(sm.material_slot + 1);
+            }
+        }
+        let mut slot_ranges: Vec<(u32, u32)> = vec![(0, 0); max_slot.max(1)];
+        for sm in submeshes.iter() {
+            if sm.node_name != target_node || sm.index_count == 0 {
+                continue;
+            }
+            let begin = node_submesh_indices.len() as u32;
+            let start = sm.begin_index as usize;
+            let end = (start + sm.index_count as usize).min(indices.len());
+            let mut cursor = start;
+            while cursor + 2 < end {
+                node_submesh_indices.push(indices[cursor]);
+                node_submesh_indices.push(indices[cursor + 1]);
+                node_submesh_indices.push(indices[cursor + 2]);
+                node_tri_to_global_tri.push(cursor / 3);
+                cursor += 3;
+            }
+            let count = node_submesh_indices.len() as u32 - begin;
+            if sm.material_slot < slot_ranges.len() {
+                slot_ranges[sm.material_slot] = (begin, count);
+            }
+        }
+        if node_submesh_indices.is_empty() {
+            continue;
+        }
+
+        for spec in static_cuts
+            .iter()
+            .filter(|c| c.target_node_name == target_node)
+        {
+            let mask = evaluate_mesh_cut_triangle_mask(
+                spec,
+                &positions,
+                &uvs,
+                &node_submesh_indices,
+                &slot_ranges,
+                &node_blendshapes,
+                &bone_names,
+                &skin_bones,
+                &all_bone_indices,
+                &all_bone_weights,
+                extracted_asset_paths,
+            );
+            for (local_ti, &cut) in mask.iter().enumerate() {
+                if cut {
+                    if let Some(&g_ti) = node_tri_to_global_tri.get(local_ti) {
+                        if g_ti < tri_removed.len() {
+                            tri_removed[g_ti] = true;
+                            touched_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dyn_idx, (_, _, spec)) in dynamic_cuts.iter().enumerate() {
+            if spec.target_node_name != target_node {
+                continue;
+            }
+            let mask = evaluate_mesh_cut_triangle_mask(
+                spec,
+                &positions,
+                &uvs,
+                &node_submesh_indices,
+                &slot_ranges,
+                &node_blendshapes,
+                &bone_names,
+                &skin_bones,
+                &all_bone_indices,
+                &all_bone_weights,
+                extracted_asset_paths,
+            );
+            for (local_ti, &cut) in mask.iter().enumerate() {
+                if cut {
+                    if let Some(&g_ti) = node_tri_to_global_tri.get(local_ti) {
+                        if g_ti < tri_dynamic_group.len() && !tri_removed[g_ti] {
+                            tri_dynamic_group[g_ti] = Some(dyn_idx);
+                            touched_any = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !touched_any {
+        return;
+    }
+
+    let mut new_indices = Vec::with_capacity(indices.len());
+    let mut new_submeshes: Vec<SubMesh> = Vec::with_capacity(submeshes.len() + dynamic_cuts.len());
+
+    for sm in submeshes.iter() {
+        let start = sm.begin_index as usize;
+        let end = (start + sm.index_count as usize).min(indices.len());
+        let mut kept_tris: Vec<u32> = Vec::new();
+        let mut split_buckets: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut cursor = start;
+        while cursor + 2 < end {
+            let g_ti = cursor / 3;
+            if !tri_removed.get(g_ti).copied().unwrap_or(false) {
+                if let Some(dyn_idx) = tri_dynamic_group.get(g_ti).copied().flatten() {
+                    let b = split_buckets.entry(dyn_idx).or_default();
+                    b.push(indices[cursor]);
+                    b.push(indices[cursor + 1]);
+                    b.push(indices[cursor + 2]);
+                } else {
+                    kept_tris.push(indices[cursor]);
+                    kept_tris.push(indices[cursor + 1]);
+                    kept_tris.push(indices[cursor + 2]);
+                }
+            }
+            cursor += 3;
+        }
+        let begin_kept = new_indices.len() as u32;
+        new_indices.extend_from_slice(&kept_tris);
+        new_submeshes.push(SubMesh::with_node_and_slot(
+            begin_kept,
+            kept_tris.len() as u32,
+            sm.material_id,
+            sm.node_name.clone(),
+            sm.default_visible,
+            sm.material_slot,
+        ));
+        let mut dyn_keys: Vec<usize> = split_buckets.keys().copied().collect();
+        dyn_keys.sort_unstable();
+        for dyn_idx in dyn_keys {
+            if let Some(bucket) = split_buckets.get(&dyn_idx) {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let (ref cut_tag, def_vis, _) = dynamic_cuts[dyn_idx];
+                let begin_split = new_indices.len() as u32;
+                new_indices.extend_from_slice(bucket);
+                new_submeshes.push(SubMesh::with_node_and_slot(
+                    begin_split,
+                    bucket.len() as u32,
+                    sm.material_id,
+                    cut_tag.clone(),
+                    sm.default_visible && def_vis,
+                    sm.material_slot,
+                ));
+            }
+        }
+    }
+
+    if !new_indices.is_empty() {
+        *indices = new_indices;
+        *submeshes = new_submeshes;
+    }
 }
 
 fn remap_fbx_extensions_to_runtime_bones(
@@ -1158,7 +2146,10 @@ fn build_humanoid_mapping(
                 }
             }
         }
-        if !map.is_empty() {
+        // Only return early if explicit overrides provided a full humanoid rig (e.g. `.fbx.meta`
+        // `humanDescription`); partial overrides like VRCAvatarDescriptor `LeftEye`/`RightEye`
+        // should fall through so the heuristic fills in the remaining body bones.
+        if map.len() >= 15 {
             return HumanoidMapping { map };
         }
     }
@@ -1371,6 +2362,7 @@ fn infer_sided_role(core: &str, left: bool) -> Option<&'static str> {
     let c: String = core
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
         .collect();
     match (left, c.as_str()) {
         (true, "shoulder" | "clavicle") => Some("leftShoulder"),
@@ -1389,8 +2381,8 @@ fn infer_sided_role(core: &str, left: bool) -> Option<&'static str> {
         (false, "foot" | "ankle") => Some("rightFoot"),
         (true, "toe" | "toes" | "toebase" | "ball") => Some("leftToes"),
         (false, "toe" | "toes" | "toebase" | "ball") => Some("rightToes"),
-        (true, "eye") => Some("leftEye"),
-        (false, "eye") => Some("rightEye"),
+        (true, "eye" | "faceeye") => Some("leftEye"),
+        (false, "eye" | "faceeye") => Some("rightEye"),
 
         // 手指（支持 Unity Proximal/Intermediate/Distal、Mixamo Hand*1/2/3、UE/VRoid *1/2/3）
         (true, "thumbproximal" | "thumbmetacarpal" | "handthumb1" | "thumb1" | "thumb01" | "thumb0") => Some("leftThumbMetacarpal"),
@@ -1493,8 +2485,7 @@ fn push_fbx_material(
     render_states.extend_from_slice(&[alpha_mode, i32::from(z_write), render_queue, 0]);
 
     let double_sided = true;
-    let mut draw_flags: u8 = if double_sided { 0x01 } else { 0x00 };
-    draw_flags |= 0x10;
+    let draw_flags: u8 = if double_sided { 0x01 } else { 0x00 };
 
     let diffuse = Vec4::new(
         info.base_color[0].clamp(0.0, 1.0),
@@ -1523,8 +2514,8 @@ fn push_fbx_material(
             0.0
         },
         ambient: Vec3::new(diffuse.x * 0.4, diffuse.y * 0.4, diffuse.z * 0.4),
-        edge_color: Vec4::new(0.22, 0.17, 0.19, 1.0),
-        edge_scale: 1.0,
+        edge_color: Vec4::ZERO,
+        edge_scale: 0.0,
         texture_index: base_tex_idx,
         environment_index: -1,
         environment_blend_mode: 0,

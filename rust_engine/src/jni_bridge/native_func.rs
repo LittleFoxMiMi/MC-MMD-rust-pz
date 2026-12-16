@@ -63,6 +63,49 @@ pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_GetToonMaterialParame
         .unwrap_or(ptr::null_mut())
 }
 
+/// 复制逐顶点描边倍率（PMX vertex edge_scale；非 PMX 填充 1.0）到 Direct ByteBuffer
+#[no_mangle]
+pub extern "system" fn Java_com_shiroha_mmdskin_NativeFunc_CopyVertexEdgeScalesToBuffer(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    buffer: JByteBuffer,
+) -> jint {
+    let Some(model_arc) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return 0;
+    };
+    let model = model_arc.lock().unwrap();
+    let count = model.vertices.len();
+    if count == 0 {
+        return 0;
+    }
+    let dst = match env.get_direct_buffer_address(&buffer) {
+        Ok(p) => p,
+        Err(_) => return 0,
+    };
+    let byte_size = count * std::mem::size_of::<f32>();
+    let capacity = env.get_direct_buffer_capacity(&buffer).unwrap_or(0);
+    if byte_size > capacity {
+        log::error!(
+            "CopyVertexEdgeScalesToBuffer: 需要 {} 字节, 容量 {}",
+            byte_size,
+            capacity
+        );
+        return 0;
+    }
+    if model.vertex_edge_scales.len() == count {
+        unsafe {
+            ptr::copy_nonoverlapping(model.vertex_edge_scales.as_ptr() as *const u8, dst, byte_size);
+        }
+    } else {
+        let ones = vec![1.0f32; count];
+        unsafe {
+            ptr::copy_nonoverlapping(ones.as_ptr() as *const u8, dst, byte_size);
+        }
+    }
+    count as jint
+}
+
 const VERSION: &str = "v1.0.6";
 const ADDITIVE_ROTATION_STRIDE: usize = 4;
 const ADDITIVE_TRANSFORM_STRIDE: usize = 10;

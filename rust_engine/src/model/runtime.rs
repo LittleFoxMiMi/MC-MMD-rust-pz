@@ -133,6 +133,7 @@ pub struct MmdModel {
     pub vertices: Arc<Vec<RuntimeVertex>>,
     pub indices: Arc<Vec<u32>>,
     pub weights: Arc<Vec<VertexWeight>>,
+    pub vertex_edge_scales: Arc<Vec<f32>>,
     pub materials: Arc<Vec<MmdMaterial>>,
     pub submeshes: Arc<Vec<SubMesh>>,
     pub texture_paths: Arc<Vec<String>>,
@@ -332,6 +333,7 @@ impl MmdModel {
             vertices: Arc::default(),
             indices: Arc::default(),
             weights: Arc::default(),
+            vertex_edge_scales: Arc::default(),
             materials: Arc::default(),
             submeshes: Arc::default(),
             texture_paths: Arc::default(),
@@ -456,6 +458,7 @@ impl MmdModel {
         pose.window_geometry_source = self.window_geometry_source.clone();
         pose.vertices = Arc::clone(&self.vertices);
         pose.weights = Arc::clone(&self.weights);
+        pose.vertex_edge_scales = Arc::clone(&self.vertex_edge_scales);
         pose.indices = Arc::clone(&self.indices);
         pose.materials = Arc::clone(&self.materials);
         pose.submeshes = Arc::clone(&self.submeshes);

@@ -7,8 +7,10 @@ mod submesh;
 
 mod bone_mapping;
 mod fbx_loader;
+mod modular_avatar;
 mod toon_material;
 mod unity_ids;
+mod unity_mesh;
 mod unity_yaml;
 mod unitypackage_loader;
 mod vrc_avatar_extras;
