@@ -3,13 +3,36 @@
 use image::{DynamicImage, GenericImageView};
 use std::path::Path;
 
-use super::Texture;
+use super::{psd, Texture};
 use crate::{MmdError, Result};
+
+/// 从文件解码为 `DynamicImage`（自动兼容 `.psd` / `.psb` 及 `image` crate 支持的格式）
+pub fn open_dynamic_image<P: AsRef<Path>>(path: P) -> Result<DynamicImage> {
+    let p = path.as_ref();
+    if psd::is_psd_path(p) {
+        return psd::decode_psd_file(p);
+    }
+    if let Ok(mut f) = std::fs::File::open(p) {
+        let mut magic = [0u8; 4];
+        if std::io::Read::read_exact(&mut f, &mut magic).is_ok() && psd::is_psd_bytes(&magic) {
+            return psd::decode_psd_file(p);
+        }
+    }
+    image::open(p).map_err(|e| MmdError::Texture(format!("Failed to load texture: {}", e)))
+}
+
+/// 从内存字节解码为 `DynamicImage`（自动兼容 `.psd` / `.psb` 及 `image` crate 支持的格式）
+pub fn load_dynamic_image_from_memory(data: &[u8]) -> Result<DynamicImage> {
+    if psd::is_psd_bytes(data) {
+        return psd::decode_psd_bytes(data);
+    }
+    image::load_from_memory(data)
+        .map_err(|e| MmdError::Texture(format!("Failed to load texture from memory: {}", e)))
+}
 
 /// 从文件加载纹理
 pub fn load_texture<P: AsRef<Path>>(path: P) -> Result<Texture> {
-    let img = image::open(path.as_ref())
-        .map_err(|e| MmdError::Texture(format!("Failed to load texture: {}", e)))?;
+    let img = open_dynamic_image(path)?;
 
     Ok(texture_from_image(img))
 }
@@ -65,8 +88,7 @@ fn has_alpha_channel(img: &DynamicImage) -> bool {
 /// 从内存加载纹理
 #[allow(dead_code)]
 pub fn load_texture_from_memory(data: &[u8]) -> Result<Texture> {
-    let img = image::load_from_memory(data)
-        .map_err(|e| MmdError::Texture(format!("Failed to load texture from memory: {}", e)))?;
+    let img = load_dynamic_image_from_memory(data)?;
 
     Ok(texture_from_image(img))
 }

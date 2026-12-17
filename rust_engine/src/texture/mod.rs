@@ -1,8 +1,11 @@
 //! 纹理加载和管理
 
 mod loader;
+pub mod psd;
 
-pub use loader::load_texture;
+pub use loader::{
+    load_dynamic_image_from_memory, load_texture, load_texture_from_memory, open_dynamic_image,
+};
 
 /// 纹理数据
 #[derive(Clone)]

@@ -1484,8 +1484,15 @@ fn ensure_java_decodable_texture(path: &Path, cache_dir: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("tex");
     let png_path = cache_dir.join(format!("{}_conv.png", stem));
     if !png_path.is_file() {
-        if let Ok(img) = image::open(path) {
-            let _ = img.save(&png_path);
+        match crate::texture::open_dynamic_image(path) {
+            Ok(img) => {
+                if let Err(e) = img.save(&png_path) {
+                    log::warn!("Failed to cache converted texture {:?}: {}", png_path, e);
+                }
+            }
+            Err(e) => {
+                log::warn!("Failed to decode texture {:?}: {}", path, e);
+            }
         }
     }
     if png_path.is_file() {
@@ -1516,8 +1523,8 @@ fn composite_alpha_mask_png(
         return Some(out_path.to_string_lossy().replace('\\', "/"));
     }
 
-    let base_img = image::open(base_tex_path).ok()?.to_rgba8();
-    let mask_raw = image::open(mask_tex_path).ok()?;
+    let base_img = crate::texture::open_dynamic_image(base_tex_path).ok()?.to_rgba8();
+    let mask_raw = crate::texture::open_dynamic_image(mask_tex_path).ok()?;
     let (w, h) = base_img.dimensions();
     let mask_img = if mask_raw.dimensions() != (w, h) {
         mask_raw
@@ -1540,6 +1547,54 @@ fn composite_alpha_mask_png(
             _ => base_a,
         };
         p[3] = (new_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out.save(&out_path).ok()?;
+    Some(out_path.to_string_lossy().replace('\\', "/"))
+}
+
+/// Composite Unity `lilToon` `_EmissionBlendMask` into `_EmissionMap` RGB and save as cached PNG.
+fn composite_emission_mask_png(
+    emission_tex_path: &str,
+    mask_tex_path: &str,
+    mat_guid: &str,
+    cache_dir: &Path,
+) -> Option<String> {
+    if mask_tex_path.is_empty() {
+        return None;
+    }
+    if emission_tex_path.is_empty() {
+        return Some(mask_tex_path.to_string());
+    }
+    let out_path = cache_dir.join(format!("{}_emmask.png", mat_guid));
+    if out_path.is_file() {
+        return Some(out_path.to_string_lossy().replace('\\', "/"));
+    }
+
+    let em_img = crate::texture::open_dynamic_image(emission_tex_path)
+        .ok()?
+        .to_rgba8();
+    let mask_raw = crate::texture::open_dynamic_image(mask_tex_path).ok()?;
+    let (w, h) = em_img.dimensions();
+    let mask_img = if mask_raw.dimensions() != (w, h) {
+        mask_raw
+            .resize_exact(w, h, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    } else {
+        mask_raw.to_rgba8()
+    };
+
+    let mut out = image::RgbImage::new(w, h);
+    for (dst, (e, m)) in out
+        .pixels_mut()
+        .zip(em_img.pixels().zip(mask_img.pixels()))
+    {
+        let a = e[3] as u32;
+        let mr = m[0] as u32;
+        let mg = m[1] as u32;
+        let mb = m[2] as u32;
+        dst[0] = ((e[0] as u32 * a * mr + 32512) / (255 * 255)) as u8;
+        dst[1] = ((e[1] as u32 * a * mg + 32512) / (255 * 255)) as u8;
+        dst[2] = ((e[2] as u32 * a * mb + 32512) / (255 * 255)) as u8;
     }
     out.save(&out_path).ok()?;
     Some(out_path.to_string_lossy().replace('\\', "/"))
@@ -1697,8 +1752,26 @@ fn normalize_unity_material(
             }
 
             if flt("_UseEmission", 0.0) > 0.5 {
-                tp.emission_tex =
-                    resolve_mat_texture_path(raw, &["_EmissionMap", "_Emissive_Tex"], extracted_paths, cache_dir);
+                let mut em_tex = resolve_mat_texture_path(
+                    raw,
+                    &["_EmissionMap", "_Emissive_Tex"],
+                    extracted_paths,
+                    cache_dir,
+                );
+                let em_mask = resolve_mat_texture_path(
+                    raw,
+                    &["_EmissionBlendMask"],
+                    extracted_paths,
+                    cache_dir,
+                );
+                if !em_mask.is_empty() {
+                    if let Some(composited) =
+                        composite_emission_mask_png(&em_tex, &em_mask, &raw.guid, cache_dir)
+                    {
+                        em_tex = composited;
+                    }
+                }
+                tp.emission_tex = em_tex;
                 let ec = col("_EmissionColor", [0.0, 0.0, 0.0, 1.0]);
                 tp.emission_color = [ec[0].max(0.0), ec[1].max(0.0), ec[2].max(0.0)];
                 tp.emission_strength = (flt("_EmissionBlend", 1.0) * ec[3].clamp(0.0, 1.0)).clamp(0.0, 4.0);
@@ -4755,6 +4828,24 @@ MonoBehaviour:
             let mat = model.materials.get(sm.material_id as usize);
             let mat_name = mat.map(|m| m.name.as_str()).unwrap_or("<none>");
             println!("  [{}] node={:?} mat={:?} def_vis={} tris={}", i, sm.node_name, mat_name, sm.default_visible, sm.index_count / 3);
+        }
+        let toon_val: serde_json::Value = serde_json::from_str(&model.toon_materials_json).unwrap_or_default();
+        if let Some(mats) = toon_val.get("materials").and_then(|v| v.as_array()) {
+            let mut found_eyes = false;
+            for m in mats {
+                let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let em = m.get("emissionTex").and_then(|v| v.as_str()).unwrap_or("");
+                if name.eq_ignore_ascii_case("eyes") || !em.is_empty() {
+                    println!("TOON MAT {:?} emissionTex={:?}", name, em);
+                }
+                assert!(!em.to_ascii_lowercase().ends_with(".psd"), "raw .psd leaked into emissionTex for {}", name);
+                if name.eq_ignore_ascii_case("eyes") {
+                    found_eyes = true;
+                    assert!(em.ends_with("_emmask.png"), "expected eyes emissionTex to be masked PNG, got {:?}", em);
+                    assert!(Path::new(em).is_file(), "eyes emissionTex file missing: {:?}", em);
+                }
+            }
+            assert!(found_eyes, "expected to find eyes toon material");
         }
         let ear_path = Path::new(r"C:\Users\LittleFoxTail\AppData\Local\Temp\pz_mmd_upkg_cache\89ef10e65c1bdbc5\8c48364de727fbb4aad3b2c7d92935ba.fbx");
         if ear_path.exists() {
