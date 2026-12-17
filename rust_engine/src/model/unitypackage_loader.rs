@@ -1600,6 +1600,165 @@ fn composite_emission_mask_png(
     Some(out_path.to_string_lossy().replace('\\', "/"))
 }
 
+/// Composite Unity `lilToon` `_Main2ndTex` / `_Main3rdTex` (with optional `_Main*BlendMask` and `_Color*`)
+/// onto `base_tex_path` and save as a cached PNG.
+#[allow(clippy::too_many_arguments)]
+fn composite_main_layer_png(
+    base_tex_path: &str,
+    layer_tex_path: &str,
+    mask_tex_path: &str,
+    color: [f32; 4],
+    blend_mode: i32,
+    alpha_mode: i32,
+    mat_guid: &str,
+    layer_idx: u8,
+    cache_dir: &Path,
+) -> Option<String> {
+    if base_tex_path.is_empty() {
+        return None;
+    }
+    let has_layer_tex = !layer_tex_path.is_empty();
+    let has_mask_tex = !mask_tex_path.is_empty();
+    let is_non_white = (color[0] - 1.0).abs() > 1e-3
+        || (color[1] - 1.0).abs() > 1e-3
+        || (color[2] - 1.0).abs() > 1e-3
+        || (color[3] - 1.0).abs() > 1e-3;
+    if !has_layer_tex && !has_mask_tex && !is_non_white {
+        return None;
+    }
+    let c0 = color[0].clamp(0.0, 1.0);
+    let c1 = color[1].clamp(0.0, 1.0);
+    let c2 = color[2].clamp(0.0, 1.0);
+    let c3 = color[3].clamp(0.0, 1.0);
+    if c3 <= 1e-4 && alpha_mode == 0 {
+        return None;
+    }
+
+    let out_path = cache_dir.join(format!(
+        "{}_m{}b{}a{}_{:02x}{:02x}{:02x}{:02x}.png",
+        mat_guid,
+        layer_idx,
+        blend_mode,
+        alpha_mode,
+        (c0 * 255.0).round() as u8,
+        (c1 * 255.0).round() as u8,
+        (c2 * 255.0).round() as u8,
+        (c3 * 255.0).round() as u8,
+    ));
+    if out_path.is_file() {
+        return Some(out_path.to_string_lossy().replace('\\', "/"));
+    }
+
+    let mut out = crate::texture::open_dynamic_image(base_tex_path)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = out.dimensions();
+
+    let layer_img = if has_layer_tex {
+        let raw = crate::texture::open_dynamic_image(layer_tex_path).ok()?;
+        if raw.dimensions() != (w, h) {
+            Some(
+                raw.resize_exact(w, h, image::imageops::FilterType::Triangle)
+                    .to_rgba8(),
+            )
+        } else {
+            Some(raw.to_rgba8())
+        }
+    } else {
+        None
+    };
+
+    let mask_img = if has_mask_tex {
+        let raw = crate::texture::open_dynamic_image(mask_tex_path).ok()?;
+        if raw.dimensions() != (w, h) {
+            Some(
+                raw.resize_exact(w, h, image::imageops::FilterType::Triangle)
+                    .to_rgba8(),
+            )
+        } else {
+            Some(raw.to_rgba8())
+        }
+    } else {
+        None
+    };
+
+    let inv255 = 1.0 / 255.0;
+    for y in 0..h {
+        for x in 0..w {
+            let p = out.get_pixel_mut(x, y);
+            let br = p[0] as f32 * inv255;
+            let bg = p[1] as f32 * inv255;
+            let bb = p[2] as f32 * inv255;
+            let ba = p[3] as f32 * inv255;
+
+            let (tr, tg, tb, ta) = if let Some(ref li) = layer_img {
+                let lp = li.get_pixel(x, y);
+                (
+                    lp[0] as f32 * inv255,
+                    lp[1] as f32 * inv255,
+                    lp[2] as f32 * inv255,
+                    lp[3] as f32 * inv255,
+                )
+            } else {
+                (1.0, 1.0, 1.0, 1.0)
+            };
+
+            let mask_r = if let Some(ref mi) = mask_img {
+                mi.get_pixel(x, y)[0] as f32 * inv255
+            } else {
+                1.0
+            };
+
+            let lr = tr * c0;
+            let lg = tg * c1;
+            let lb = tb * c2;
+            let a = (ta * c3 * mask_r).clamp(0.0, 1.0);
+
+            if a > 0.0 {
+                let (nr, ng, nb) = match blend_mode {
+                    1 => (
+                        (br + lr * a).clamp(0.0, 1.0),
+                        (bg + lg * a).clamp(0.0, 1.0),
+                        (bb + lb * a).clamp(0.0, 1.0),
+                    ), // Add
+                    2 => (
+                        br + (1.0 - (1.0 - br) * (1.0 - lr) - br) * a,
+                        bg + (1.0 - (1.0 - bg) * (1.0 - lg) - bg) * a,
+                        bb + (1.0 - (1.0 - bb) * (1.0 - lb) - bb) * a,
+                    ), // Screen
+                    3 => (
+                        br + (br * lr - br) * a,
+                        bg + (bg * lg - bg) * a,
+                        bb + (bb * lb - bb) * a,
+                    ), // Multiply
+                    _ => (
+                        br + (lr - br) * a,
+                        bg + (lg - bg) * a,
+                        bb + (lb - bb) * a,
+                    ), // Normal
+                };
+                p[0] = (nr * 255.0).round().clamp(0.0, 255.0) as u8;
+                p[1] = (ng * 255.0).round().clamp(0.0, 255.0) as u8;
+                p[2] = (nb * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+
+            if alpha_mode != 0 {
+                let na = match alpha_mode {
+                    1 => a,
+                    2 => (ba * a).clamp(0.0, 1.0),
+                    3 => (ba + a).clamp(0.0, 1.0),
+                    4 => (ba - a).clamp(0.0, 1.0),
+                    _ => ba,
+                };
+                p[3] = (na * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    out.save(&out_path).ok()?;
+    Some(out_path.to_string_lossy().replace('\\', "/"))
+}
+
 fn normalize_unity_material(
     raw: &UnityMaterialRaw,
     mat_asset_path: &str,
@@ -1621,6 +1780,52 @@ fn normalize_unity_material(
         extracted_paths,
         cache_dir,
     );
+
+    // Composite lilToon 2nd and 3rd main color layers (`_Main2ndTex`, `_Main3rdTex`) into base texture
+    if family == "liltoon" && !base_tex_path.is_empty() {
+        if flt("_UseMain2ndTex", 0.0) > 0.5 {
+            let tex2 = resolve_mat_texture_path(raw, &["_Main2ndTex"], extracted_paths, cache_dir);
+            let mask2 =
+                resolve_mat_texture_path(raw, &["_Main2ndBlendMask"], extracted_paths, cache_dir);
+            let col2 = col("_Color2nd", [1.0, 1.0, 1.0, 1.0]);
+            let bm2 = flt("_Main2ndTexBlendMode", 0.0).round() as i32;
+            let am2 = flt("_Main2ndTexAlphaMode", 0.0).round() as i32;
+            if let Some(composited) = composite_main_layer_png(
+                &base_tex_path,
+                &tex2,
+                &mask2,
+                col2,
+                bm2,
+                am2,
+                &raw.guid,
+                2,
+                cache_dir,
+            ) {
+                base_tex_path = composited;
+            }
+        }
+        if flt("_UseMain3rdTex", 0.0) > 0.5 {
+            let tex3 = resolve_mat_texture_path(raw, &["_Main3rdTex"], extracted_paths, cache_dir);
+            let mask3 =
+                resolve_mat_texture_path(raw, &["_Main3rdBlendMask"], extracted_paths, cache_dir);
+            let col3 = col("_Color3rd", [1.0, 1.0, 1.0, 1.0]);
+            let bm3 = flt("_Main3rdTexBlendMode", 0.0).round() as i32;
+            let am3 = flt("_Main3rdTexAlphaMode", 0.0).round() as i32;
+            if let Some(composited) = composite_main_layer_png(
+                &base_tex_path,
+                &tex3,
+                &mask3,
+                col3,
+                bm3,
+                am3,
+                &raw.guid,
+                3,
+                cache_dir,
+            ) {
+                base_tex_path = composited;
+            }
+        }
+    }
 
     let queue = raw.custom_render_queue;
     let z_write_flt = flt("_ZWrite", 1.0);
@@ -4877,6 +5082,52 @@ MonoBehaviour:
                     c.get("submeshes"),
                     c.get("morphs").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_local_repi_unitypackage() {
+        let pkg = Path::new(r"C:\Users\LittleFoxTail\Zomboid\PZ_MMD\MMD_Model\Repi_1.01\Repi_1.01.unitypackage");
+        if !pkg.exists() {
+            println!("Skip: {:?} not found", pkg);
+            return;
+        }
+        let model = load_unitypackage(pkg, None).expect("load Repi_1.01.unitypackage");
+        println!("Repi materials ({}), morphs ({}), vrc_fx_pose={}:", model.materials.len(), model.morph_manager.morph_count(), model.vrc_fx_pose.is_some());
+        for &idx in &[27usize, 525, 604, 522, 528, 609, 417, 284, 285, 288] {
+            if let Some(m) = model.morph_manager.get_morph(idx) {
+                let max_d = m.vertex_offsets.iter().map(|o| o.offset.length()).fold(0.0f32, f32::max);
+                println!("  morph[{}] name={:?} type={:?} v_offsets={} max_delta={:.5}", idx, m.name, m.morph_type, m.vertex_offsets.len(), max_d);
+            }
+        }
+        if let Some(mut fx) = model.vrc_fx_pose.clone() {
+            println!("  fx active_params={:?}", fx.active_params());
+            let m_ov = fx.morph_overrides().to_vec();
+            println!("  fx morph_overrides len={} sample={:?}", m_ov.len(), &m_ov[..m_ov.len().min(20)]);
+        }
+        for (i, m) in model.materials.iter().enumerate() {
+            println!("  [{}] name={:?} tex_idx={}", i, m.name, m.texture_index);
+        }
+        let menu_val: serde_json::Value = serde_json::from_str(&model.vrc_menu_json).unwrap_or_default();
+        let controls = menu_val.get("controls").and_then(|v| v.as_array());
+        println!("Repi VRC menu controls ({}):", controls.map(|c| c.len()).unwrap_or(0));
+        if let Some(arr) = controls {
+            for c in arr {
+                println!(
+                    "  [{}] {} ({}) param={} val={:?} submeshes={:?} morphs={}",
+                    c.get("category").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("param").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("value"),
+                    c.get("submeshes"),
+                    c.get("morphOps").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                );
+                if c.get("param").and_then(|v| v.as_str()) == Some("SYNC_EM_EMOTE") {
+                    println!("    raw={}", c);
+                }
             }
         }
     }

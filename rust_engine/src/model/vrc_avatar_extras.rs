@@ -2079,7 +2079,8 @@ fn parse_fx_controller(
     }
 
     for doc in &docs {
-        if doc.class_id != 1101 {
+        // Support both AnimatorStateTransition (1101) and AnimatorTransition (1109, used by SubStateMachine m_EntryTransitions)
+        if doc.class_id != 1101 && doc.class_id != 1109 {
             continue;
         }
         let Some(dst_fid) = doc
@@ -3159,7 +3160,13 @@ pub(crate) fn build_vrc_fx_pose_graph(
                 &mut graph.clips,
                 &mut graph.referenced_params,
             ) {
-                graph.roots.push(node);
+                // Only parameter-driven BlendTrees belong in the continuous FX pose runtime.
+                // A bare AnimationClip in m_DefaultState (e.g. FaceEmo / WD-Off "AllZero" reset
+                // clip) has zero parameters and would otherwise permanently zero out facial
+                // expression morphOps driven by state-machine transitions.
+                if !matches!(node, FxMotionNode::Clip(_)) {
+                    graph.roots.push(node);
+                }
             }
         }
     }

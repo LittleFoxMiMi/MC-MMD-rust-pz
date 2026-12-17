@@ -1452,7 +1452,15 @@ impl MmdModel {
         };
         let overrides = fx.morph_overrides();
         for &(morph_idx, weight) in overrides {
-            self.morph_manager.set_morph_weight(morph_idx, weight);
+            // begin_animation() + pz_manual_morphs already establish the frame baseline (0.0 for
+            // untouched morphs, non-zero for active VRC expression morphOps / manual sliders / VMD).
+            // Never let a 0.0 FX BlendTree morph override clobber an active facial expression.
+            if weight > 1e-5 {
+                let current = self.morph_manager.get_morph_weight(morph_idx);
+                if weight > current {
+                    self.morph_manager.set_morph_weight(morph_idx, weight);
+                }
+            }
         }
     }
 
