@@ -38,6 +38,9 @@ pub(crate) struct RawVrcControl {
     pub param: String,
     pub param_value: f32,
     pub default_value: f32,
+    pub min_value: f32,
+    pub max_value: f32,
+    pub drives_fx: bool,
     pub icon_guid: Option<String>,
     /// (node_name, on_visible, off_visible)
     pub node_ops: Vec<(String, bool, bool)>,
@@ -55,6 +58,8 @@ pub(crate) struct ParsedVrcMenuPlan {
     pub material_guids: HashSet<String>,
     /// Nodes referenced with `m_IsActive == 1` in toggle anims or MA `ObjectToggle` that must stay in the mesh even if initially hidden.
     pub keep_inactive_nodes: HashSet<String>,
+    /// Runtime VRChat FX / Modular Avatar BlendTree bone-pose graph (for live sliders/puppets/toggles).
+    pub fx_pose_graph: VrcFxPoseGraph,
 }
 
 // ============================================================================
@@ -114,6 +119,22 @@ pub(crate) fn build_vrc_physics_and_constraints(
     prefab_docs_chain: &[(String, Vec<UnityDocument>)],
     fbx_guid: &str,
     fid_to_node: &HashMap<i64, String>,
+) -> Option<VrmExtensions> {
+    build_vrc_physics_and_constraints_with_ext(
+        summary,
+        prefab_docs_chain,
+        fbx_guid,
+        fid_to_node,
+        &HashMap::new(),
+    )
+}
+
+pub(crate) fn build_vrc_physics_and_constraints_with_ext(
+    summary: &FbxSceneSummary,
+    prefab_docs_chain: &[(String, Vec<UnityDocument>)],
+    fbx_guid: &str,
+    fid_to_node: &HashMap<i64, String>,
+    ext_fbx_fid_to_node_idx: &HashMap<(String, i64), usize>,
 ) -> Option<VrmExtensions> {
     let node_name_to_idx: HashMap<&str, usize> = summary
         .nodes
@@ -188,6 +209,7 @@ pub(crate) fn build_vrc_physics_and_constraints(
     let mut local_fid_to_fbx_idx: HashMap<i64, usize> = HashMap::new();
     let mut claimed_fbx_idx: HashSet<usize> = HashSet::new();
     let mut go_name: HashMap<i64, String> = HashMap::new();
+    let mut go_active: HashMap<i64, bool> = HashMap::new();
     let mut go_to_tr: HashMap<i64, i64> = HashMap::new();
     let mut tr_father: HashMap<i64, i64> = HashMap::new();
     let mut tr_local: HashMap<i64, LocalTr> = HashMap::new();
@@ -214,6 +236,13 @@ pub(crate) fn build_vrc_physics_and_constraints(
                                 claimed_fbx_idx.insert(idx);
                             }
                         }
+                    } else if let Some(&idx) = cso
+                        .guid
+                        .as_ref()
+                        .and_then(|cg| ext_fbx_fid_to_node_idx.get(&(cg.clone(), cso.file_id)))
+                    {
+                        local_fid_to_fbx_idx.insert(doc.file_id, idx);
+                        claimed_fbx_idx.insert(idx);
                     } else if let Some(&prev_idx) = local_fid_to_fbx_idx.get(&cso.file_id) {
                         local_fid_to_fbx_idx.insert(doc.file_id, prev_idx);
                         claimed_fbx_idx.insert(prev_idx);
@@ -227,6 +256,9 @@ pub(crate) fn build_vrc_physics_and_constraints(
                         if !name.is_empty() {
                             go_name.insert(doc.file_id, name.to_string());
                         }
+                    }
+                    if let Some(act) = doc.body.get_bool("m_IsActive") {
+                        go_active.insert(doc.file_id, act);
                     }
                 }
                 4 => {
@@ -409,12 +441,46 @@ pub(crate) fn build_vrc_physics_and_constraints(
         None
     };
 
+    let is_go_hierarchy_active = |start_go: i64| -> bool {
+        if start_go == 0 {
+            return true;
+        }
+        if go_active.get(&start_go) == Some(&false) {
+            return false;
+        }
+        let mut cur_tr = match go_to_tr.get(&start_go) {
+            Some(&t) => t,
+            None => return true,
+        };
+        for _ in 0..32 {
+            let Some(&parent_tr) = tr_father.get(&cur_tr) else {
+                break;
+            };
+            if let Some(&pgid) = tr_to_go.get(&parent_tr) {
+                if go_active.get(&pgid) == Some(&false) {
+                    return false;
+                }
+            }
+            cur_tr = parent_tr;
+        }
+        true
+    };
+
     // 1. Convert VRCPhysBoneColliders
     let mut colliders: Vec<SpringBoneCollider> = Vec::new();
     let mut collider_fid_to_idx: HashMap<i64, usize> = HashMap::new();
 
     for doc in collider_docs {
         if doc.body.get_bool("m_Enabled") == Some(false) {
+            continue;
+        }
+        let owner_go = doc
+            .body
+            .get("m_GameObject")
+            .and_then(YamlValue::as_unity_ref)
+            .map(|r| r.file_id)
+            .unwrap_or(0);
+        if !is_go_hierarchy_active(owner_go) {
             continue;
         }
         if doc.body.get_bool("insideBounds") == Some(true) {
@@ -505,6 +571,15 @@ pub(crate) fn build_vrc_physics_and_constraints(
         if doc.body.get_bool("m_Enabled") == Some(false) {
             continue;
         }
+        let owner_go = doc
+            .body
+            .get("m_GameObject")
+            .and_then(YamlValue::as_unity_ref)
+            .map(|r| r.file_id)
+            .unwrap_or(0);
+        if !is_go_hierarchy_active(owner_go) {
+            continue;
+        }
         let immobile_type = doc.body.get_i64("immobileType").unwrap_or(0); // 0=AllMotion, 1=World
         let immobile = doc.body.get_f32("immobile").unwrap_or(0.0).clamp(0.0, 1.0);
         // Only `immobileType == 0 (AllMotion)` with `immobile == 1` freezes the bone completely;
@@ -575,6 +650,9 @@ pub(crate) fn build_vrc_physics_and_constraints(
         let gravity_base = doc.body.get_f32("gravity").unwrap_or(0.0).clamp(-2.0, 2.0);
         let gravity_falloff_base = doc.body.get_f32("gravityFalloff").unwrap_or(0.0).clamp(0.0, 1.0);
         let radius_base = doc.body.get_f32("radius").unwrap_or(0.02).clamp(0.0, 0.25);
+        let limit_type = doc.body.get_i64("limitType").unwrap_or(0); // 0=None, 1=Angle, 2=Hinge, 3=Polar
+        let max_angle_x_base = doc.body.get_f32("maxAngleX").unwrap_or(45.0).clamp(0.0, 180.0);
+        let max_angle_z_base = doc.body.get_f32("maxAngleZ").unwrap_or(45.0).clamp(0.0, 180.0);
         let endpoint_pos = doc
             .body
             .get("endpointPosition")
@@ -587,6 +665,9 @@ pub(crate) fn build_vrc_physics_and_constraints(
         let stiffness_curve = parse_anim_curve(doc.body.get("stiffnessCurve"));
         let gravity_curve = parse_anim_curve(doc.body.get("gravityCurve"));
         let radius_curve = parse_anim_curve(doc.body.get("radiusCurve"));
+        let immobile_curve = parse_anim_curve(doc.body.get("immobileCurve"));
+        let max_angle_x_curve = parse_anim_curve(doc.body.get("maxAngleXCurve"));
+        let max_angle_z_curve = parse_anim_curve(doc.body.get("maxAngleZCurve"));
 
         // Build collider group for this PhysBone
         let mut group_colliders: Vec<usize> = Vec::new();
@@ -702,13 +783,23 @@ pub(crate) fn build_vrc_physics_and_constraints(
                 } else {
                     [0.0, -1.0, 0.0]
                 };
-                // Blend drag gently with `immobile` only for AllMotion (immobileType == 0)
-                let immobile_drag_boost = if immobile_type == 0 {
-                    1.0 + immobile * 0.5
-                } else {
-                    1.0
+                let drag_force = (1.0 - momentum).clamp(0.08, 0.98);
+                let joint_immobile = (immobile * eval_curve(&immobile_curve, ratio)).clamp(0.0, 1.0);
+                let max_angle_rad = match limit_type {
+                    1 | 2 => {
+                        let deg = (max_angle_x_base * eval_curve(&max_angle_x_curve, ratio))
+                            .clamp(1.0, 179.0);
+                        Some(deg.to_radians())
+                    }
+                    3 => {
+                        let deg_x = (max_angle_x_base * eval_curve(&max_angle_x_curve, ratio))
+                            .clamp(1.0, 179.0);
+                        let deg_z = (max_angle_z_base * eval_curve(&max_angle_z_curve, ratio))
+                            .clamp(1.0, 179.0);
+                        Some(deg_x.max(deg_z).to_radians())
+                    }
+                    _ => None,
                 };
-                let drag_force = ((1.0 - momentum) * immobile_drag_boost).clamp(0.08, 0.98);
 
                 joints.push(SpringBoneJoint {
                     node: node_idx,
@@ -717,6 +808,8 @@ pub(crate) fn build_vrc_physics_and_constraints(
                     gravity_power,
                     gravity_dir,
                     drag_force,
+                    max_angle_rad,
+                    immobile: joint_immobile,
                 });
             }
 
@@ -1076,6 +1169,16 @@ pub(crate) fn parse_vrc_menu_plan(
         }
     }
 
+    // 1b. Build runtime FX / Modular Avatar BlendTree bone-pose graph so live sliders,
+    //     2D puppets, and toggles that drive bone rotations/scales are discovered and bound.
+    plan.fx_pose_graph = build_vrc_fx_pose_graph(
+        prefab_docs_chain,
+        ma_plan,
+        guid_to_path,
+        guid_to_text,
+    );
+    let fx_driven_params = plan.fx_pose_graph.referenced_params.clone();
+
     // 2. Parse FX AnimatorController + Modular Avatar `MergeAnimator` / `MergeBlendTree`
     //    Maps: (param, val_int_100) -> Option<(anim_guid, path_prefix)>
     let mut fx_state_anims: HashMap<(String, i32), Option<(String, String)>> = HashMap::new();
@@ -1156,6 +1259,7 @@ pub(crate) fn parse_vrc_menu_plan(
         name: String,
         ctype: i64,
         param: String,
+        sub_params: Vec<String>,
         val: f32,
         icon_guid: Option<String>,
         ma_comp_fid: Option<i64>,
@@ -1164,15 +1268,17 @@ pub(crate) fn parse_vrc_menu_plan(
 
     let mut unified_items: Vec<UnifiedMenuEntry> = Vec::new();
     if let Some(ref mg) = root_menu_guid {
-        let mut raw_base: Vec<(String, String, i64, String, f32, Option<String>)> = Vec::new();
+        let mut raw_base: Vec<(String, String, i64, String, Vec<String>, f32, Option<String>)> =
+            Vec::new();
         let mut visited_menus = HashSet::new();
         collect_menu_controls(mg, "Menu", guid_to_text, &mut visited_menus, &mut raw_base);
-        for (category, name, ctype, param, val, icon_guid) in raw_base {
+        for (category, name, ctype, param, sub_params, val, icon_guid) in raw_base {
             unified_items.push(UnifiedMenuEntry {
                 category,
                 name,
                 ctype,
                 param,
+                sub_params,
                 val,
                 icon_guid,
                 ma_comp_fid: None,
@@ -1197,6 +1303,7 @@ pub(crate) fn parse_vrc_menu_plan(
                 name: item.name.clone(),
                 ctype: item.control_type,
                 param: eff_param,
+                sub_params: item.sub_params.clone(),
                 val: item.value,
                 icon_guid: item.icon_guid.clone(),
                 ma_comp_fid: (item.comp_fid != 0).then_some(item.comp_fid),
@@ -1240,34 +1347,97 @@ pub(crate) fn parse_vrc_menu_plan(
             name,
             ctype,
             param,
+            sub_params,
             val,
             icon_guid,
             ma_comp_fid,
             ma_is_default,
         } = entry;
 
+        if ctype == 201 || ctype == 202 {
+            // TwoAxisPuppet (201: 2 axes in -1..+1) or FourAxisPuppet (202: 4 axes in 0..1)
+            let (min_v, max_v, axis_labels): (f32, f32, &[&str]) = if ctype == 201 {
+                (-1.0, 1.0, &["Horizontal", "Vertical"])
+            } else {
+                (0.0, 1.0, &["Up", "Right", "Down", "Left"])
+            };
+            for (axis_i, axis_param) in sub_params.iter().enumerate() {
+                if axis_param.is_empty() {
+                    continue;
+                }
+                let drives_fx = fx_driven_params.contains(axis_param);
+                let anim_pair = fx_radial_anims.get(axis_param).cloned();
+                let mut morph_ops: Vec<(String, String, f32, f32)> = Vec::new();
+                if let Some((ag, prefix)) = anim_pair {
+                    used_anim_guids.insert(ag.clone());
+                    let clip = get_anim(&ag, &prefix);
+                    morph_ops = clip
+                        .bs_ops
+                        .into_iter()
+                        .map(|(n, bs, v0, v1)| (n, bs, v1, v0))
+                        .collect();
+                    if let Some(ma) = ma_plan {
+                        propagate_blendshape_sync_ops(&ma.blendshape_syncs, &mut morph_ops);
+                    }
+                }
+                if !drives_fx && morph_ops.is_empty() {
+                    continue;
+                }
+                if let Some(ref ig) = icon_guid {
+                    plan.icon_guids.insert(ig.clone());
+                }
+                let axis_tag = axis_labels
+                    .get(axis_i)
+                    .copied()
+                    .unwrap_or("Axis");
+                let def_v = param_defaults
+                    .get(axis_param)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(min_v, max_v);
+                plan.controls.push(RawVrcControl {
+                    id: unique_id(format!("slider:{}/{}_{}", category, name, axis_tag)),
+                    category: category.clone(),
+                    name: format!("{} ({})", name, axis_tag),
+                    kind: "slider".to_string(),
+                    param: axis_param.clone(),
+                    param_value: max_v,
+                    default_value: def_v,
+                    min_value: min_v,
+                    max_value: max_v,
+                    drives_fx,
+                    icon_guid: icon_guid.clone(),
+                    node_ops: Vec::new(),
+                    morph_ops,
+                    material_ops: Vec::new(),
+                });
+            }
+            continue;
+        }
+
         if ctype == 203 {
             // RadialPuppet slider (0..1)
+            let drives_fx = !param.is_empty() && fx_driven_params.contains(&param);
             let anim_pair = fx_radial_anims.get(&param).cloned().or_else(|| {
                 find_anim_guid_by_name(guid_to_path, &param)
                     .or_else(|| find_anim_guid_by_name(guid_to_path, &name))
                     .map(|g| (g, String::new()))
             });
-            let Some((ag, prefix)) = anim_pair else {
-                continue;
-            };
-            used_anim_guids.insert(ag.clone());
-            let clip = get_anim(&ag, &prefix);
-            if clip.bs_ops.is_empty() {
-                continue;
+            let mut morph_ops: Vec<(String, String, f32, f32)> = Vec::new();
+            if let Some((ag, prefix)) = anim_pair {
+                used_anim_guids.insert(ag.clone());
+                let clip = get_anim(&ag, &prefix);
+                morph_ops = clip
+                    .bs_ops
+                    .into_iter()
+                    .map(|(n, bs, v0, v1)| (n, bs, v1, v0))
+                    .collect();
+                if let Some(ma) = ma_plan {
+                    propagate_blendshape_sync_ops(&ma.blendshape_syncs, &mut morph_ops);
+                }
             }
-            let mut morph_ops: Vec<(String, String, f32, f32)> = clip
-                .bs_ops
-                .into_iter()
-                .map(|(n, bs, v0, v1)| (n, bs, v1, v0))
-                .collect();
-            if let Some(ma) = ma_plan {
-                propagate_blendshape_sync_ops(&ma.blendshape_syncs, &mut morph_ops);
+            if !drives_fx && morph_ops.is_empty() {
+                continue;
             }
             if let Some(ref ig) = icon_guid {
                 plan.icon_guids.insert(ig.clone());
@@ -1281,6 +1451,9 @@ pub(crate) fn parse_vrc_menu_plan(
                 param,
                 param_value: 1.0,
                 default_value: def_v,
+                min_value: 0.0,
+                max_value: 1.0,
+                drives_fx,
                 icon_guid,
                 node_ops: Vec::new(),
                 morph_ops,
@@ -1472,7 +1645,8 @@ pub(crate) fn parse_vrc_menu_plan(
             propagate_blendshape_sync_ops(&ma.blendshape_syncs, &mut morph_ops);
         }
 
-        if node_ops.is_empty() && morph_ops.is_empty() && material_ops.is_empty() {
+        let drives_fx = !param.is_empty() && fx_driven_params.contains(&param);
+        if !drives_fx && node_ops.is_empty() && morph_ops.is_empty() && material_ops.is_empty() {
             // Skip non-visual gimmicks (e.g. contact receivers)
             continue;
         }
@@ -1498,6 +1672,9 @@ pub(crate) fn parse_vrc_menu_plan(
             param,
             param_value: val,
             default_value: if default_on { 1.0 } else { 0.0 },
+            min_value: 0.0,
+            max_value: 1.0,
+            drives_fx,
             icon_guid,
             node_ops,
             morph_ops,
@@ -1516,8 +1693,14 @@ pub(crate) fn parse_vrc_menu_plan(
             if !l.ends_with(".anim") {
                 return false;
             }
-            let is_facial =
-                l.contains("/facial/") || l.contains("/expression/") || l.contains("/face/");
+            let is_facial = l.contains("/facial/")
+                || l.contains("/facial ")
+                || l.contains("/facial_")
+                || l.contains("/expression/")
+                || l.contains("/expressions/")
+                || l.contains("/expression ")
+                || l.contains("/expression_")
+                || l.contains("/face/");
             let excluded = l.contains("basic")
                 || l.contains("lipsync")
                 || l.contains("afk")
@@ -1558,6 +1741,9 @@ pub(crate) fn parse_vrc_menu_plan(
             param: "__vrc_expression__".to_string(),
             param_value: 1.0,
             default_value: 0.0,
+            min_value: 0.0,
+            max_value: 1.0,
+            drives_fx: false,
             icon_guid: None,
             node_ops: Vec::new(),
             morph_ops: non_zero_bs,
@@ -1735,7 +1921,7 @@ fn collect_menu_controls(
     category: &str,
     guid_to_text: &HashMap<String, String>,
     visited: &mut HashSet<String>,
-    out: &mut Vec<(String, String, i64, String, f32, Option<String>)>,
+    out: &mut Vec<(String, String, i64, String, Vec<String>, f32, Option<String>)>,
 ) {
     if !visited.insert(menu_guid.to_string()) {
         return;
@@ -1773,15 +1959,26 @@ fn collect_menu_controls(
                 continue;
             }
 
+            let sub_params: Vec<String> = ctrl
+                .get("subParameters")
+                .and_then(YamlValue::as_seq)
+                .map(|seq| {
+                    seq.iter()
+                        .map(|p| p.get_str("name").unwrap_or("").trim().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             let param = if ctype == 203 {
-                ctrl.get("subParameters")
-                    .and_then(YamlValue::as_seq)
-                    .and_then(|s| s.first())
-                    .and_then(|p| p.get_str("name"))
-                    .or_else(|| ctrl.get("parameter").and_then(|p| p.get_str("name")))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
+                sub_params
+                    .first()
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ctrl.get("parameter")
+                            .and_then(|p| p.get_str("name"))
+                            .map(|s| s.trim().to_string())
+                    })
+                    .unwrap_or_default()
             } else {
                 ctrl.get("parameter")
                     .and_then(|p| p.get_str("name"))
@@ -1791,7 +1988,15 @@ fn collect_menu_controls(
             };
             let val = ctrl.get_f32("value").unwrap_or(1.0);
             if !name.is_empty() {
-                out.push((category.to_string(), name, ctype, param, val, icon_guid));
+                out.push((
+                    category.to_string(),
+                    name,
+                    ctype,
+                    param,
+                    sub_params,
+                    val,
+                    icon_guid,
+                ));
             }
         }
     }
@@ -1906,9 +2111,11 @@ fn parse_fx_controller(
         };
         let thresh = c.get_f32("m_EventTreshold").unwrap_or(0.0);
         let target_val_key = match mode {
-            1 => Some(100),                            // Bool true
-            2 => Some(0),                              // Bool false
-            6 => Some((thresh * 100.0).round() as i32), // Equals
+            1 => Some(100),                                  // Bool true
+            2 => Some(0),                                    // Bool false
+            3 if thresh >= 0.0 && thresh < 1.0 => Some(100), // Float Greater (e.g. > 0.5 -> ON)
+            4 if thresh > 0.0 && thresh <= 1.0 => Some(0),   // Float Less (e.g. < 0.5 -> OFF)
+            6 => Some((thresh * 100.0).round() as i32),      // Equals
             _ => None,
         };
         if let Some(vk) = target_val_key {
@@ -2117,7 +2324,8 @@ fn parse_unity_anim(txt: &str, path_prefix: &str) -> ParsedAnimClip {
                 }
                 let first_val = keys[0].1;
                 let last_val = keys[keys.len() - 1].1;
-                if attr == "m_IsActive" {
+                let cid = entry.get_i64("classID").unwrap_or(0);
+                if attr == "m_IsActive" || (attr == "m_Enabled" && (cid == 23 || cid == 137)) {
                     out.active_ops
                         .push((node_name, first_val > 0.5, last_val > 0.5));
                 } else if let Some(bs_name) = attr.strip_prefix("blendShape.") {
@@ -2165,6 +2373,1187 @@ fn parse_unity_anim(txt: &str, path_prefix: &str) -> ParsedAnimClip {
         }
     }
     out
+}
+
+/// Static bone rest-pose override evaluated from FX / Modular Avatar default Animator states
+/// (e.g. nine-tailed fox `tail_rotate*` fan-out poses stored in default BlendTrees).
+/// Keyed by `(parent_segment_in_anim_path, leaf_bone_name)` so case-sensitive Unity paths
+/// (such as `ear_root/ear_L` vs `Ear_root/ear_L`) never falsely collide.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DefaultBonePoseOverride {
+    pub euler_deg: Option<[f32; 3]>,
+    pub scale: Option<[f32; 3]>,
+}
+
+/// Evaluate default states of the avatar's FX AnimatorController and any Modular Avatar
+/// `MergeAnimator` FX controllers (using `VRCExpressionParameters` + MA `Parameters` defaults)
+/// to collect static bone local Euler rotation & scale overrides (`m_EulerCurves` / `m_ScaleCurves`).
+/// Convert Unity left-handed intrinsic Z-X-Y Euler degrees into right-handed (negate-X) quaternion.
+pub(crate) fn unity_euler_deg_to_rh_quat(euler_deg: [f32; 3]) -> Quat {
+    let rx = euler_deg[0].to_radians();
+    let ry = euler_deg[1].to_radians();
+    let rz = euler_deg[2].to_radians();
+    // Unity Euler(rx, ry, rz) = Ry(ry) * Rx(rx) * Rz(rz) in LH; under S = diag(-1, 1, 1) -> RH:
+    // Rx stays +rx, Ry becomes -ry, Rz becomes -rz.
+    Quat::from_rotation_y(-ry) * Quat::from_rotation_x(rx) * Quat::from_rotation_z(-rz)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FxUnboundBoneClip {
+    /// ((parent_name_opt, leaf_bone_name), target_local_rot_rh, target_local_scale)
+    pub curves: Vec<((Option<String>, String), Option<Quat>, Option<Vec3>)>,
+    /// (node_name, blendshape_name, target_weight_0_to_1)
+    pub morph_curves: Vec<(String, String, f32)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FxMotionNode {
+    Clip(usize),
+    Blend1D {
+        param: String,
+        children: Vec<(f32, FxMotionNode)>,
+    },
+    Blend2D {
+        param_x: String,
+        param_y: String,
+        blend_type: u8,
+        children: Vec<([f32; 2], FxMotionNode)>,
+    },
+    Direct {
+        children: Vec<(String, FxMotionNode)>,
+    },
+    All(Vec<FxMotionNode>),
+}
+
+/// Unbound runtime VRChat FX / Modular Avatar BlendTree bone-pose graph.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VrcFxPoseGraph {
+    pub roots: Vec<FxMotionNode>,
+    pub clips: Vec<FxUnboundBoneClip>,
+    pub default_params: HashMap<String, f32>,
+    pub referenced_params: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FxBoneBinding {
+    bone_index: usize,
+    parent_bind_world_rot: Quat,
+    bind_local_rot: Quat,
+    bind_local_scale: Vec3,
+}
+
+#[derive(Clone, Debug)]
+struct FxCompiledClip {
+    /// (binding_idx, target_local_rot_rh, target_local_scale)
+    curves: Vec<(usize, Option<Quat>, Option<Vec3>)>,
+    /// (morph_binding_idx, target_weight_0_to_1)
+    morph_curves: Vec<(usize, f32)>,
+}
+
+/// Bound, zero-allocation-per-frame runtime evaluator for VRChat FX / MA BlendTree bone & morph poses.
+#[derive(Clone, Debug)]
+pub struct VrcFxPoseRuntime {
+    roots: Vec<FxMotionNode>,
+    clips: Vec<FxCompiledClip>,
+    bindings: Vec<FxBoneBinding>,
+    morph_bindings: Vec<usize>,
+    default_params: HashMap<String, f32>,
+    params: HashMap<String, f32>,
+    /// Cached per-bone animation overrides: (bone_index, anim_rot_opt, anim_scale_opt)
+    cached_overrides: Vec<(usize, Option<Quat>, Option<Vec3>)>,
+    /// Cached per-morph weight overrides: (morph_index, weight_0_to_1)
+    cached_morph_overrides: Vec<(usize, f32)>,
+    dirty: bool,
+}
+
+impl VrcFxPoseRuntime {
+    /// Compile an unbound `VrcFxPoseGraph` against the final `FbxSceneSummary` nodes, morphs, and `BoneSet` basis.
+    pub(crate) fn compile(
+        graph: &VrcFxPoseGraph,
+        augmented_summary: &FbxSceneSummary,
+        morph_lookup: &HashMap<String, usize>,
+        virtual_bone_offset: usize,
+        basis_rot: Quat,
+    ) -> Option<Self> {
+        if graph.roots.is_empty() || graph.clips.is_empty() {
+            return None;
+        }
+        let n_nodes = augmented_summary.nodes.len();
+        // Precompute bind world rotations & local rotations/scales in FBX right-handed space
+        let mut world_rots = vec![Quat::IDENTITY; n_nodes];
+        let mut world_scales = vec![Vec3::ONE; n_nodes];
+        for (i, node) in augmented_summary.nodes.iter().enumerate() {
+            let (s, r, _) = node.node_to_world.to_scale_rotation_translation();
+            world_rots[i] = if r.is_finite() { r.normalize() } else { Quat::IDENTITY };
+            world_scales[i] = if s.is_finite() { s } else { Vec3::ONE };
+        }
+
+        // Map (parent_name_opt, leaf_name) -> node_index (exact case-sensitive match!)
+        let mut by_parent_leaf: HashMap<(Option<String>, String), usize> = HashMap::new();
+        let mut by_leaf: HashMap<String, usize> = HashMap::new();
+        for (i, node) in augmented_summary.nodes.iter().enumerate() {
+            let p_name = node
+                .parent
+                .and_then(|pi| augmented_summary.nodes.get(pi))
+                .map(|pn| pn.name.clone());
+            by_parent_leaf.insert((p_name, node.name.clone()), i);
+            by_leaf.entry(node.name.clone()).or_insert(i);
+        }
+
+        let mut node_to_binding: HashMap<usize, usize> = HashMap::new();
+        let mut bindings: Vec<FxBoneBinding> = Vec::new();
+        let mut morph_idx_to_binding: HashMap<usize, usize> = HashMap::new();
+        let mut morph_bindings: Vec<usize> = Vec::new();
+        let mut compiled_clips: Vec<FxCompiledClip> = Vec::with_capacity(graph.clips.len());
+
+        for clip in &graph.clips {
+            let mut curves = Vec::new();
+            for ((parent_opt, leaf), rot_opt, scale_opt) in &clip.curves {
+                let node_idx_opt = if parent_opt.is_some() {
+                    by_parent_leaf
+                        .get(&(parent_opt.clone(), leaf.clone()))
+                        .copied()
+                } else {
+                    by_leaf.get(leaf).copied()
+                };
+                let Some(node_idx) = node_idx_opt else {
+                    continue;
+                };
+                let bind_idx = *node_to_binding.entry(node_idx).or_insert_with(|| {
+                    let parent_idx = augmented_summary.nodes[node_idx].parent;
+                    let p_world_rot_fbx = parent_idx
+                        .map(|pi| world_rots[pi])
+                        .unwrap_or(Quat::IDENTITY);
+                    let p_world_scale_fbx = parent_idx
+                        .map(|pi| world_scales[pi])
+                        .unwrap_or(Vec3::ONE);
+                    let bind_local_rot = (p_world_rot_fbx.inverse() * world_rots[node_idx]).normalize();
+                    let bind_local_scale = Vec3::new(
+                        if p_world_scale_fbx.x.abs() > 1e-6 {
+                            world_scales[node_idx].x / p_world_scale_fbx.x
+                        } else {
+                            1.0
+                        },
+                        if p_world_scale_fbx.y.abs() > 1e-6 {
+                            world_scales[node_idx].y / p_world_scale_fbx.y
+                        } else {
+                            1.0
+                        },
+                        if p_world_scale_fbx.z.abs() > 1e-6 {
+                            world_scales[node_idx].z / p_world_scale_fbx.z
+                        } else {
+                            1.0
+                        },
+                    );
+                    let idx = bindings.len();
+                    bindings.push(FxBoneBinding {
+                        bone_index: node_idx + virtual_bone_offset,
+                        parent_bind_world_rot: (basis_rot * p_world_rot_fbx).normalize(),
+                        bind_local_rot,
+                        bind_local_scale,
+                    });
+                    idx
+                });
+                curves.push((bind_idx, *rot_opt, *scale_opt));
+            }
+
+            let mut morph_curves = Vec::new();
+            for (node_name, bs_name, weight) in &clip.morph_curves {
+                let full_key = format!("{} [{}]", bs_name, node_name).to_ascii_lowercase();
+                let Some(&morph_idx) = morph_lookup.get(&full_key) else {
+                    continue;
+                };
+                let m_bind_idx = *morph_idx_to_binding.entry(morph_idx).or_insert_with(|| {
+                    let idx = morph_bindings.len();
+                    morph_bindings.push(morph_idx);
+                    idx
+                });
+                morph_curves.push((m_bind_idx, *weight));
+            }
+
+            compiled_clips.push(FxCompiledClip {
+                curves,
+                morph_curves,
+            });
+        }
+
+        if bindings.is_empty() && morph_bindings.is_empty() {
+            return None;
+        }
+
+        let mut rt = Self {
+            roots: graph.roots.clone(),
+            clips: compiled_clips,
+            bindings,
+            morph_bindings,
+            default_params: graph.default_params.clone(),
+            params: graph.default_params.clone(),
+            cached_overrides: Vec::new(),
+            cached_morph_overrides: Vec::new(),
+            dirty: true,
+        };
+        rt.evaluate_if_dirty();
+        Some(rt)
+    }
+
+    /// Replace live user-overridden VRChat parameters (omitted parameters revert to defaults).
+    pub fn set_parameters(&mut self, updates: &[(String, f32)]) {
+        self.params = self.default_params.clone();
+        for (k, v) in updates {
+            if v.is_finite() {
+                self.params.insert(k.clone(), *v);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Re-evaluate BlendTrees if parameters changed and return cached per-bone animation overrides.
+    pub fn overrides(&mut self) -> &[(usize, Option<Quat>, Option<Vec3>)] {
+        self.evaluate_if_dirty();
+        &self.cached_overrides
+    }
+
+    /// Re-evaluate BlendTrees if parameters changed and return cached per-morph weight overrides.
+    pub fn morph_overrides(&mut self) -> &[(usize, f32)] {
+        self.evaluate_if_dirty();
+        &self.cached_morph_overrides
+    }
+
+    /// Returns parameter names whose BlendTree subtrees actually bind to at least one bone or morph
+    /// on the compiled avatar (excluding dead/unloaded world-gimmick props).
+    pub fn active_params(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for root in &self.roots {
+            collect_active_fx_params(root, &self.clips, &mut out);
+        }
+        out
+    }
+
+    fn evaluate_if_dirty(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        self.cached_overrides.clear();
+        self.cached_morph_overrides.clear();
+
+        let n_bind = self.bindings.len();
+        let n_morph = self.morph_bindings.len();
+        // Per-binding accumulators for hemisphere-aligned quaternion nlerp and linear scale blend
+        let mut rot_ref: Vec<Option<Quat>> = vec![None; n_bind];
+        let mut rot_sum: Vec<[f32; 4]> = vec![[0.0; 4]; n_bind];
+        let mut rot_w: Vec<f32> = vec![0.0; n_bind];
+        let mut scale_sum: Vec<Vec3> = vec![Vec3::ZERO; n_bind];
+        let mut scale_w: Vec<f32> = vec![0.0; n_bind];
+        let mut morph_sum: Vec<f32> = vec![0.0; n_morph];
+        let mut morph_w: Vec<f32> = vec![0.0; n_morph];
+
+        let mut weighted_clips: Vec<(usize, f32)> = Vec::new();
+        for root in &self.roots {
+            eval_fx_motion_node(root, 1.0, &self.params, &mut weighted_clips);
+        }
+
+        for (clip_idx, weight) in weighted_clips {
+            if weight <= 1e-5 {
+                continue;
+            }
+            let Some(clip) = self.clips.get(clip_idx) else {
+                continue;
+            };
+            for &(bind_idx, rot_opt, scale_opt) in &clip.curves {
+                if let Some(q) = rot_opt {
+                    let aligned = match rot_ref[bind_idx] {
+                        Some(r) if r.dot(q) < 0.0 => -q,
+                        Some(_) => q,
+                        None => {
+                            rot_ref[bind_idx] = Some(q);
+                            q
+                        }
+                    };
+                    rot_sum[bind_idx][0] += aligned.x * weight;
+                    rot_sum[bind_idx][1] += aligned.y * weight;
+                    rot_sum[bind_idx][2] += aligned.z * weight;
+                    rot_sum[bind_idx][3] += aligned.w * weight;
+                    rot_w[bind_idx] += weight;
+                }
+                if let Some(s) = scale_opt {
+                    scale_sum[bind_idx] += s * weight;
+                    scale_w[bind_idx] += weight;
+                }
+            }
+            for &(m_bind_idx, m_val) in &clip.morph_curves {
+                morph_sum[m_bind_idx] += m_val * weight;
+                morph_w[m_bind_idx] += weight;
+            }
+        }
+
+        for (bind_idx, b) in self.bindings.iter().enumerate() {
+            let anim_rot = if rot_w[bind_idx] > 1e-5 {
+                let q = Quat::from_xyzw(
+                    rot_sum[bind_idx][0],
+                    rot_sum[bind_idx][1],
+                    rot_sum[bind_idx][2],
+                    rot_sum[bind_idx][3],
+                );
+                if q.length_squared() > 1e-8 {
+                    let l_target = q.normalize();
+                    let local_delta = l_target * b.bind_local_rot.inverse();
+                    let world_delta =
+                        (b.parent_bind_world_rot * local_delta * b.parent_bind_world_rot.inverse())
+                            .normalize();
+                    Some(world_delta)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let anim_scale = if scale_w[bind_idx] > 1e-5 {
+                let s_target = scale_sum[bind_idx] / scale_w[bind_idx];
+                Some(Vec3::new(
+                    if b.bind_local_scale.x.abs() > 1e-5 {
+                        s_target.x / b.bind_local_scale.x
+                    } else {
+                        s_target.x
+                    },
+                    if b.bind_local_scale.y.abs() > 1e-5 {
+                        s_target.y / b.bind_local_scale.y
+                    } else {
+                        s_target.y
+                    },
+                    if b.bind_local_scale.z.abs() > 1e-5 {
+                        s_target.z / b.bind_local_scale.z
+                    } else {
+                        s_target.z
+                    },
+                ))
+            } else {
+                None
+            };
+
+            if anim_rot.is_some() || anim_scale.is_some() {
+                self.cached_overrides.push((b.bone_index, anim_rot, anim_scale));
+            }
+        }
+
+        for (m_bind_idx, &morph_idx) in self.morph_bindings.iter().enumerate() {
+            if morph_w[m_bind_idx] > 1e-5 {
+                let w = (morph_sum[m_bind_idx] / morph_w[m_bind_idx]).clamp(0.0, 1.0);
+                self.cached_morph_overrides.push((morph_idx, w));
+            }
+        }
+    }
+}
+
+fn collect_active_fx_params(
+    node: &FxMotionNode,
+    clips: &[FxCompiledClip],
+    out: &mut HashSet<String>,
+) -> bool {
+    match node {
+        FxMotionNode::Clip(idx) => clips
+            .get(*idx)
+            .is_some_and(|c| !c.curves.is_empty() || !c.morph_curves.is_empty()),
+        FxMotionNode::All(children) => {
+            let mut any = false;
+            for ch in children {
+                if collect_active_fx_params(ch, clips, out) {
+                    any = true;
+                }
+            }
+            any
+        }
+        FxMotionNode::Direct { children } => {
+            let mut any = false;
+            for (p, ch) in children {
+                if collect_active_fx_params(ch, clips, out) {
+                    any = true;
+                    if !p.is_empty() {
+                        out.insert(p.clone());
+                    }
+                }
+            }
+            any
+        }
+        FxMotionNode::Blend1D { param, children } => {
+            let mut any = false;
+            for (_, ch) in children {
+                if collect_active_fx_params(ch, clips, out) {
+                    any = true;
+                }
+            }
+            if any && !param.is_empty() {
+                out.insert(param.clone());
+            }
+            any
+        }
+        FxMotionNode::Blend2D {
+            param_x,
+            param_y,
+            children,
+            ..
+        } => {
+            let mut any = false;
+            for (_, ch) in children {
+                if collect_active_fx_params(ch, clips, out) {
+                    any = true;
+                }
+            }
+            if any {
+                if !param_x.is_empty() {
+                    out.insert(param_x.clone());
+                }
+                if !param_y.is_empty() {
+                    out.insert(param_y.clone());
+                }
+            }
+            any
+        }
+    }
+}
+
+fn eval_fx_motion_node(
+    node: &FxMotionNode,
+    weight: f32,
+    params: &HashMap<String, f32>,
+    out: &mut Vec<(usize, f32)>,
+) {
+    if weight <= 1e-5 {
+        return;
+    }
+    match node {
+        FxMotionNode::Clip(idx) => out.push((*idx, weight)),
+        FxMotionNode::All(children) => {
+            for ch in children {
+                eval_fx_motion_node(ch, weight, params, out);
+            }
+        }
+        FxMotionNode::Direct { children } => {
+            for (p, ch) in children {
+                let w = params.get(p).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                if w > 1e-5 {
+                    eval_fx_motion_node(ch, weight * w, params, out);
+                }
+            }
+        }
+        FxMotionNode::Blend1D { param, children } => {
+            if children.is_empty() {
+                return;
+            }
+            if children.len() == 1 {
+                eval_fx_motion_node(&children[0].1, weight, params, out);
+                return;
+            }
+            let val = params.get(param).copied().unwrap_or(0.0);
+            if val <= children[0].0 {
+                eval_fx_motion_node(&children[0].1, weight, params, out);
+                return;
+            }
+            let last = children.len() - 1;
+            if val >= children[last].0 {
+                eval_fx_motion_node(&children[last].1, weight, params, out);
+                return;
+            }
+            for i in 0..last {
+                let t0 = children[i].0;
+                let t1 = children[i + 1].0;
+                if val >= t0 && val <= t1 {
+                    let span = t1 - t0;
+                    if span.abs() < 1e-5 {
+                        eval_fx_motion_node(&children[i].1, weight, params, out);
+                    } else {
+                        let a = ((val - t0) / span).clamp(0.0, 1.0);
+                        eval_fx_motion_node(&children[i].1, weight * (1.0 - a), params, out);
+                        eval_fx_motion_node(&children[i + 1].1, weight * a, params, out);
+                    }
+                    return;
+                }
+            }
+        }
+        FxMotionNode::Blend2D {
+            param_x,
+            param_y,
+            blend_type,
+            children,
+        } => {
+            if children.is_empty() {
+                return;
+            }
+            let vx = params.get(param_x).copied().unwrap_or(0.0);
+            let vy = params.get(param_y).copied().unwrap_or(0.0);
+            let positions: Vec<[f32; 2]> = children.iter().map(|(p, _)| *p).collect();
+            let weights = eval_blend_2d_weights([vx, vy], &positions, *blend_type);
+            for ((_, ch), w) in children.iter().zip(weights.into_iter()) {
+                if w > 1e-5 {
+                    eval_fx_motion_node(ch, weight * w, params, out);
+                }
+            }
+        }
+    }
+}
+
+/// Johansen (2009) Gradient Band Interpolation matching Unity's 2D BlendTree
+/// (`blend_type == 1|2`: Directional2D, `blend_type == 3`: FreeformCartesian2D).
+pub(crate) fn eval_blend_2d_weights(target: [f32; 2], points: &[[f32; 2]], blend_type: u8) -> Vec<f32> {
+    let n = points.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+    // Exact corner snap so control points like (0, -1) or (0, 0) produce exact 1.0 weights
+    for (i, p) in points.iter().enumerate() {
+        let dx = target[0] - p[0];
+        let dy = target[1] - p[1];
+        if dx * dx + dy * dy < 1e-6 {
+            let mut w = vec![0.0; n];
+            w[i] = 1.0;
+            return w;
+        }
+    }
+
+    let mut weights = vec![0.0f32; n];
+    if blend_type == 3 {
+        // FreeformCartesian2D
+        for i in 0..n {
+            let pi = points[i];
+            let mut wi = 1.0f32;
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let pj = points[j];
+                let dij_x = pj[0] - pi[0];
+                let dij_y = pj[1] - pi[1];
+                let len_sq = dij_x * dij_x + dij_y * dij_y;
+                if len_sq < 1e-8 {
+                    continue;
+                }
+                let dit_x = target[0] - pi[0];
+                let dit_y = target[1] - pi[1];
+                let h = 1.0 - (dit_x * dij_x + dit_y * dij_y) / len_sq;
+                wi = wi.min(h.clamp(0.0, 1.0));
+            }
+            weights[i] = wi;
+        }
+    } else {
+        // SimpleDirectional2D (1) / FreeformDirectional2D (2) — Polar Gradient Band
+        let signed_angle = |a: [f32; 2], b: [f32; 2]| -> f32 {
+            let la = (a[0] * a[0] + a[1] * a[1]).sqrt();
+            let lb = (b[0] * b[0] + b[1] * b[1]).sqrt();
+            if la < 1e-5 || lb < 1e-5 {
+                0.0
+            } else {
+                let cross = a[0] * b[1] - a[1] * b[0];
+                let dot = a[0] * b[0] + a[1] * b[1];
+                cross.atan2(dot)
+            }
+        };
+        let rt = (target[0] * target[0] + target[1] * target[1]).sqrt();
+        for i in 0..n {
+            let pi = points[i];
+            let ri = (pi[0] * pi[0] + pi[1] * pi[1]).sqrt();
+            let mut wi = 1.0f32;
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let pj = points[j];
+                let rj = (pj[0] * pj[0] + pj[1] * pj[1]).sqrt();
+                let r_avg = ((ri + rj) * 0.5).max(1e-4);
+                let (v_ij_x, v_ij_y, v_it_x, v_it_y) = if ri < 1e-5 {
+                    // i is at origin: angle to j is 0, angle to target is 0 (pure radial falloff)
+                    ((rj - ri) / r_avg, 0.0, (rt - ri) / r_avg, 0.0)
+                } else {
+                    let ang_ij = signed_angle(pi, pj) * 2.0;
+                    let ang_it = if rt < 1e-5 {
+                        0.0
+                    } else {
+                        signed_angle(pi, target) * 2.0
+                    };
+                    ((rj - ri) / r_avg, ang_ij, (rt - ri) / r_avg, ang_it)
+                };
+                let len_sq = v_ij_x * v_ij_x + v_ij_y * v_ij_y;
+                if len_sq < 1e-8 {
+                    continue;
+                }
+                let h = 1.0 - (v_it_x * v_ij_x + v_it_y * v_ij_y) / len_sq;
+                wi = wi.min(h.clamp(0.0, 1.0));
+            }
+            weights[i] = wi;
+        }
+    }
+
+    let sum: f32 = weights.iter().sum();
+    if sum > 1e-6 {
+        for w in &mut weights {
+            *w /= sum;
+        }
+    } else {
+        // Fallback: nearest neighbor
+        let mut best_i = 0usize;
+        let mut best_d = f32::MAX;
+        for (i, p) in points.iter().enumerate() {
+            let d = (target[0] - p[0]).powi(2) + (target[1] - p[1]).powi(2);
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        weights[best_i] = 1.0;
+    }
+    weights
+}
+
+/// Build a runtime-evaluatable `VrcFxPoseGraph` from FX `AnimatorController` and Modular Avatar
+/// `MergeAnimator` / `MergeBlendTree` components (preserving all 1D/2D/Direct BlendTree parameters).
+pub(crate) fn build_vrc_fx_pose_graph(
+    prefab_docs_chain: &[(String, Vec<UnityDocument>)],
+    ma_plan: Option<&ModularAvatarPlan>,
+    guid_to_path: &HashMap<String, String>,
+    guid_to_text: &HashMap<String, String>,
+) -> VrcFxPoseGraph {
+    let (_, _, fx_ctrl_guid, mut default_params) =
+        find_vrc_descriptor_menu_and_params(prefab_docs_chain, guid_to_path, guid_to_text);
+    if let Some(ma) = ma_plan {
+        for (k, &v) in &ma.param_defaults {
+            default_params.insert(k.clone(), v);
+        }
+    }
+
+    let fx_replaced = ma_plan
+        .map(|ma| {
+            ma.merged_animators
+                .iter()
+                .any(|m| m.layer_type == 5 && m.merge_mode == 1)
+        })
+        .unwrap_or(false);
+
+    let mut controllers: Vec<(String, Vec<super::modular_avatar::MaParamConfig>)> = Vec::new();
+    if !fx_replaced {
+        if let Some(g) = fx_ctrl_guid {
+            controllers.push((g, Vec::new()));
+        }
+    }
+    if let Some(ma) = ma_plan {
+        for m in &ma.merged_animators {
+            if m.layer_type == 5 {
+                controllers.push((m.controller_guid.clone(), m.param_remaps.clone()));
+            }
+        }
+    }
+
+    let mut graph = VrcFxPoseGraph {
+        roots: Vec::new(),
+        clips: Vec::new(),
+        default_params,
+        referenced_params: HashSet::new(),
+    };
+    let mut clip_guid_to_idx: HashMap<String, Option<usize>> = HashMap::new();
+
+    for (ctrl_guid, remaps) in controllers {
+        let Some(txt) = guid_to_text.get(&ctrl_guid) else {
+            continue;
+        };
+        let docs = parse_unity_documents(txt);
+        let mut states: HashMap<i64, &UnityDocument> = HashMap::new();
+        let mut state_machines: HashMap<i64, &UnityDocument> = HashMap::new();
+        let mut blend_trees: HashMap<i64, &UnityDocument> = HashMap::new();
+        let mut controller_doc: Option<&UnityDocument> = None;
+
+        for doc in &docs {
+            match doc.class_id {
+                91 => controller_doc = Some(doc),
+                1102 => {
+                    states.insert(doc.file_id, doc);
+                }
+                1107 => {
+                    state_machines.insert(doc.file_id, doc);
+                }
+                206 => {
+                    blend_trees.insert(doc.file_id, doc);
+                }
+                _ => {}
+            }
+        }
+        let Some(ctrl) = controller_doc else {
+            continue;
+        };
+
+        if let Some(params) = ctrl
+            .body
+            .get("m_AnimatorParameters")
+            .and_then(YamlValue::as_seq)
+        {
+            for p in params {
+                let Some(raw_name) = p.get_str("m_Name").map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mapped = if remaps.is_empty() {
+                    raw_name.to_string()
+                } else {
+                    super::modular_avatar::apply_param_remaps(raw_name, &remaps, 0)
+                };
+                let ptype = p.get_i64("m_Type").unwrap_or(1);
+                let val = match ptype {
+                    1 => p.get_f32("m_DefaultFloat").unwrap_or(0.0),
+                    3 => p.get_i64("m_DefaultInt").unwrap_or(0) as f32,
+                    4 => {
+                        if p.get_i64("m_DefaultBool").unwrap_or(0) != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
+                };
+                graph.default_params.entry(mapped).or_insert(val);
+            }
+        }
+
+        let Some(layers) = ctrl.body.get("m_AnimatorLayers").and_then(YamlValue::as_seq) else {
+            continue;
+        };
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let weight = layer.get_f32("m_DefaultWeight").unwrap_or(0.0);
+            if layer_idx > 0 && weight <= 0.01 {
+                continue;
+            }
+            let Some(sm_fid) = layer
+                .get("m_StateMachine")
+                .and_then(YamlValue::as_unity_ref)
+                .map(|r| r.file_id)
+            else {
+                continue;
+            };
+            let Some(sm) = state_machines.get(&sm_fid) else {
+                continue;
+            };
+            let Some(def_state_fid) = sm
+                .body
+                .get("m_DefaultState")
+                .and_then(YamlValue::as_unity_ref)
+                .map(|r| r.file_id)
+            else {
+                continue;
+            };
+            let Some(state) = states.get(&def_state_fid) else {
+                continue;
+            };
+            let Some(motion_ref) = state.body.get("m_Motion").and_then(YamlValue::as_unity_ref)
+            else {
+                continue;
+            };
+            let mut visited = HashSet::new();
+            if let Some(node) = compile_fx_motion_ref(
+                motion_ref.file_id,
+                motion_ref.guid.as_deref(),
+                &blend_trees,
+                &remaps,
+                guid_to_text,
+                &mut visited,
+                &mut clip_guid_to_idx,
+                &mut graph.clips,
+                &mut graph.referenced_params,
+            ) {
+                graph.roots.push(node);
+            }
+        }
+    }
+
+    if let Some(ma) = ma_plan {
+        for bt in &ma.merged_blend_trees {
+            let mut visited = HashSet::new();
+            let empty_bts = HashMap::new();
+            if let Some(node) = compile_fx_motion_ref(
+                bt.motion_file_id,
+                Some(bt.motion_guid.as_str()),
+                &empty_bts,
+                &bt.param_remaps,
+                guid_to_text,
+                &mut visited,
+                &mut clip_guid_to_idx,
+                &mut graph.clips,
+                &mut graph.referenced_params,
+            ) {
+                graph.roots.push(node);
+            }
+        }
+    }
+
+    graph
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_fx_motion_ref(
+    file_id: i64,
+    guid: Option<&str>,
+    local_blend_trees: &HashMap<i64, &UnityDocument>,
+    remaps: &[super::modular_avatar::MaParamConfig],
+    guid_to_text: &HashMap<String, String>,
+    visited: &mut HashSet<(String, i64)>,
+    clip_guid_to_idx: &mut HashMap<String, Option<usize>>,
+    clips: &mut Vec<FxUnboundBoneClip>,
+    referenced_params: &mut HashSet<String>,
+) -> Option<FxMotionNode> {
+    if file_id == 0 && guid.is_none() {
+        return None;
+    }
+    let key = (guid.unwrap_or("").to_string(), file_id);
+    if !visited.insert(key.clone()) {
+        return None;
+    }
+
+    let result = if let Some(g) = guid {
+        if file_id == 7400000 {
+            let idx_opt = *clip_guid_to_idx.entry(g.to_string()).or_insert_with(|| {
+                let txt = guid_to_text.get(g)?;
+                let mut raw_map = HashMap::new();
+                parse_static_bone_curves_from_anim(txt, &mut raw_map);
+                let morph_curves = parse_static_morph_curves_from_anim(txt);
+                if raw_map.is_empty() && morph_curves.is_empty() {
+                    return None;
+                }
+                let curves = raw_map
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            v.euler_deg.map(unity_euler_deg_to_rh_quat),
+                            v.scale.map(Vec3::from_array),
+                        )
+                    })
+                    .collect();
+                let idx = clips.len();
+                clips.push(FxUnboundBoneClip {
+                    curves,
+                    morph_curves,
+                });
+                Some(idx)
+            });
+            idx_opt.map(FxMotionNode::Clip)
+        } else if let Some(txt) = guid_to_text.get(g) {
+            let ext_docs = parse_unity_documents(txt);
+            let mut ext_bts: HashMap<i64, &UnityDocument> = HashMap::new();
+            for d in &ext_docs {
+                if d.class_id == 206 {
+                    ext_bts.insert(d.file_id, d);
+                }
+            }
+            if let Some(bt_doc) = ext_bts.get(&file_id).or_else(|| ext_bts.get(&20600000)) {
+                compile_fx_blend_tree(
+                    bt_doc,
+                    &ext_bts,
+                    remaps,
+                    guid_to_text,
+                    visited,
+                    clip_guid_to_idx,
+                    clips,
+                    referenced_params,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if let Some(bt_doc) = local_blend_trees.get(&file_id) {
+        compile_fx_blend_tree(
+            bt_doc,
+            local_blend_trees,
+            remaps,
+            guid_to_text,
+            visited,
+            clip_guid_to_idx,
+            clips,
+            referenced_params,
+        )
+    } else {
+        None
+    };
+
+    visited.remove(&key);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_fx_blend_tree(
+    doc: &UnityDocument,
+    local_blend_trees: &HashMap<i64, &UnityDocument>,
+    remaps: &[super::modular_avatar::MaParamConfig],
+    guid_to_text: &HashMap<String, String>,
+    visited: &mut HashSet<(String, i64)>,
+    clip_guid_to_idx: &mut HashMap<String, Option<usize>>,
+    clips: &mut Vec<FxUnboundBoneClip>,
+    referenced_params: &mut HashSet<String>,
+) -> Option<FxMotionNode> {
+    let blend_type = doc.body.get_i64("m_BlendType").unwrap_or(0);
+    let childs = doc.body.get("m_Childs").and_then(YamlValue::as_seq)?;
+    if childs.is_empty() {
+        return None;
+    }
+
+    let map_param = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || remaps.is_empty() {
+            trimmed.to_string()
+        } else {
+            super::modular_avatar::apply_param_remaps(trimmed, remaps, 0)
+        }
+    };
+
+    match blend_type {
+        0 => {
+            let first_t = childs[0].get_f32("m_Threshold").unwrap_or(0.0);
+            let all_equal = childs.len() > 1
+                && childs
+                    .iter()
+                    .all(|c| (c.get_f32("m_Threshold").unwrap_or(0.0) - first_t).abs() < 1e-4);
+            if all_equal {
+                let mut nodes = Vec::new();
+                for ch in childs {
+                    let Some(mref) = ch.get("m_Motion").and_then(YamlValue::as_unity_ref) else {
+                        continue;
+                    };
+                    if let Some(n) = compile_fx_motion_ref(
+                        mref.file_id,
+                        mref.guid.as_deref(),
+                        local_blend_trees,
+                        remaps,
+                        guid_to_text,
+                        visited,
+                        clip_guid_to_idx,
+                        clips,
+                        referenced_params,
+                    ) {
+                        nodes.push(n);
+                    }
+                }
+                if nodes.is_empty() {
+                    None
+                } else {
+                    Some(FxMotionNode::All(nodes))
+                }
+            } else {
+                let param = map_param(doc.body.get_str("m_BlendParameter").unwrap_or(""));
+                let mut entries: Vec<(f32, FxMotionNode)> = Vec::new();
+                for ch in childs {
+                    let Some(mref) = ch.get("m_Motion").and_then(YamlValue::as_unity_ref) else {
+                        continue;
+                    };
+                    if let Some(n) = compile_fx_motion_ref(
+                        mref.file_id,
+                        mref.guid.as_deref(),
+                        local_blend_trees,
+                        remaps,
+                        guid_to_text,
+                        visited,
+                        clip_guid_to_idx,
+                        clips,
+                        referenced_params,
+                    ) {
+                        let t = ch.get_f32("m_Threshold").unwrap_or(0.0);
+                        entries.push((t, n));
+                    }
+                }
+                if entries.is_empty() {
+                    return None;
+                }
+                entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if !param.is_empty() {
+                    referenced_params.insert(param.clone());
+                }
+                Some(FxMotionNode::Blend1D {
+                    param,
+                    children: entries,
+                })
+            }
+        }
+        1..=3 => {
+            let param_x = map_param(doc.body.get_str("m_BlendParameter").unwrap_or(""));
+            let param_y = map_param(doc.body.get_str("m_BlendParameterY").unwrap_or(""));
+            let mut entries: Vec<([f32; 2], FxMotionNode)> = Vec::new();
+            for ch in childs {
+                let Some(mref) = ch.get("m_Motion").and_then(YamlValue::as_unity_ref) else {
+                    continue;
+                };
+                if let Some(n) = compile_fx_motion_ref(
+                    mref.file_id,
+                    mref.guid.as_deref(),
+                    local_blend_trees,
+                    remaps,
+                    guid_to_text,
+                    visited,
+                    clip_guid_to_idx,
+                    clips,
+                    referenced_params,
+                ) {
+                    let pos = ch.get("m_Position");
+                    let px = pos.and_then(|v| v.get_f32("x")).unwrap_or(0.0);
+                    let py = pos.and_then(|v| v.get_f32("y")).unwrap_or(0.0);
+                    entries.push(([px, py], n));
+                }
+            }
+            if entries.is_empty() {
+                return None;
+            }
+            if !param_x.is_empty() {
+                referenced_params.insert(param_x.clone());
+            }
+            if !param_y.is_empty() {
+                referenced_params.insert(param_y.clone());
+            }
+            Some(FxMotionNode::Blend2D {
+                param_x,
+                param_y,
+                blend_type: blend_type as u8,
+                children: entries,
+            })
+        }
+        4 => {
+            let mut entries: Vec<(String, FxMotionNode)> = Vec::new();
+            for ch in childs {
+                let Some(mref) = ch.get("m_Motion").and_then(YamlValue::as_unity_ref) else {
+                    continue;
+                };
+                let dp = map_param(ch.get_str("m_DirectBlendParameter").unwrap_or(""));
+                if let Some(n) = compile_fx_motion_ref(
+                    mref.file_id,
+                    mref.guid.as_deref(),
+                    local_blend_trees,
+                    remaps,
+                    guid_to_text,
+                    visited,
+                    clip_guid_to_idx,
+                    clips,
+                    referenced_params,
+                ) {
+                    if !dp.is_empty() {
+                        referenced_params.insert(dp.clone());
+                    }
+                    entries.push((dp, n));
+                }
+            }
+            if entries.is_empty() {
+                None
+            } else {
+                Some(FxMotionNode::Direct { children: entries })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_static_morph_curves_from_anim(txt: &str) -> Vec<(String, String, f32)> {
+    let mut out = Vec::new();
+    let docs = parse_unity_documents(txt);
+    for doc in &docs {
+        if doc.class_id != 74 {
+            continue;
+        }
+        let Some(float_curves) = doc.body.get("m_FloatCurves").and_then(YamlValue::as_seq) else {
+            continue;
+        };
+        for entry in float_curves {
+            let attr = entry.get_str("attribute").unwrap_or("");
+            let Some(bs_name) = attr.strip_prefix("blendShape.") else {
+                continue;
+            };
+            let path = entry.get_str("path").unwrap_or("");
+            let node_name = path.rsplit('/').next().unwrap_or(path).trim();
+            if node_name.is_empty() || bs_name.is_empty() {
+                continue;
+            }
+            let keys = parse_anim_curve(entry.get("curve"));
+            if keys.is_empty() {
+                continue;
+            }
+            let first = keys[0].1;
+            let last = keys[keys.len() - 1].1;
+            if !first.is_finite() || !last.is_finite() || (first - last).abs() > 1.0 {
+                continue;
+            }
+            out.push((
+                node_name.to_string(),
+                bs_name.to_string(),
+                (first / 100.0).clamp(0.0, 1.0),
+            ));
+        }
+    }
+    out
+}
+
+fn parse_static_vec3_curve(curve_val: Option<&YamlValue>) -> Option<[f32; 3]> {
+    let seq = curve_val?.get("m_Curve")?.as_seq()?;
+    if seq.is_empty() {
+        return None;
+    }
+    let first = seq.first()?.get("value")?.as_vec3()?;
+    if !first.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if seq.len() > 1 {
+        let last = seq.last()?.get("value")?.as_vec3()?;
+        // Ignore dynamic looping animations where start and end values differ significantly.
+        if (first[0] - last[0]).abs() > 0.5
+            || (first[1] - last[1]).abs() > 0.5
+            || (first[2] - last[2]).abs() > 0.5
+        {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+fn split_anim_parent_and_leaf(path: &str) -> Option<(Option<String>, String)> {
+    let mut parts = path.rsplit('/');
+    let leaf = parts.next()?.trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let parent = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((parent, leaf.to_string()))
+}
+
+fn parse_static_bone_curves_from_anim(
+    txt: &str,
+    out: &mut HashMap<(Option<String>, String), DefaultBonePoseOverride>,
+) {
+    let docs = parse_unity_documents(txt);
+    for doc in docs {
+        if doc.class_id != 74 {
+            continue;
+        }
+        if let Some(curves) = doc.body.get("m_EulerCurves").and_then(YamlValue::as_seq) {
+            for entry in curves {
+                let path = entry.get_str("path").unwrap_or("");
+                let Some(key) = split_anim_parent_and_leaf(path) else {
+                    continue;
+                };
+                if let Some(euler) = parse_static_vec3_curve(entry.get("curve")) {
+                    out.entry(key).or_default().euler_deg = Some(euler);
+                }
+            }
+        }
+        if let Some(curves) = doc.body.get("m_ScaleCurves").and_then(YamlValue::as_seq) {
+            for entry in curves {
+                let path = entry.get_str("path").unwrap_or("");
+                let Some(key) = split_anim_parent_and_leaf(path) else {
+                    continue;
+                };
+                if let Some(scale) = parse_static_vec3_curve(entry.get("curve")) {
+                    out.entry(key).or_default().scale = Some(scale);
+                }
+            }
+        }
+    }
 }
 
 /// Downsample extracted icon PNGs to crisp `128x128` RGBA thumbnails in cache for low-VRAM UI rendering.
@@ -2220,6 +3609,9 @@ pub(crate) fn serialize_vrc_menu_json(
             morph_lookup.insert(m.name.to_ascii_lowercase(), (mi, def_w));
         }
     }
+
+    let active_fx_params: Option<HashSet<String>> =
+        model.vrc_fx_pose.as_ref().map(|fx| fx.active_params());
 
     let mut icon_thumb_cache: HashMap<String, String> = HashMap::new();
     let mut serialized_controls = Vec::new();
@@ -2286,7 +3678,15 @@ pub(crate) fn serialize_vrc_menu_json(
             }
         }
 
-        if submesh_ops.is_empty() && morph_ops.is_empty() && material_ops.is_empty() {
+        let effective_drives_fx = ctrl.drives_fx
+            && active_fx_params
+                .as_ref()
+                .is_some_and(|s| s.contains(&ctrl.param));
+        if !effective_drives_fx
+            && submesh_ops.is_empty()
+            && morph_ops.is_empty()
+            && material_ops.is_empty()
+        {
             continue;
         }
 
@@ -2312,6 +3712,9 @@ pub(crate) fn serialize_vrc_menu_json(
             "param": ctrl.param,
             "paramValue": ctrl.param_value,
             "defaultValue": ctrl.default_value,
+            "minValue": ctrl.min_value,
+            "maxValue": ctrl.max_value,
+            "drivesFx": effective_drives_fx,
             "iconPath": icon_path,
             "submeshOps": submesh_ops,
             "morphOps": morph_ops,
@@ -2595,5 +3998,110 @@ RotationConstraint:
         let mut chains_first = Vec::new();
         collect_physbone_chains(0, 1, &children_of, &ignore, &mut HashSet::new(), &mut Vec::new(), &mut chains_first);
         assert_eq!(chains_first, vec![vec![0, 1, 2, 3], vec![4, 5]]);
+    }
+
+    #[test]
+    fn eval_blend_2d_weights_snaps_corners_and_interpolates_midpoints() {
+        let pts = vec![
+            [0.0, 0.0],
+            [0.0, -1.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [1.0, 0.0],
+        ];
+        // Exact center snap
+        let w_center = eval_blend_2d_weights([0.0, 0.0], &pts, 1);
+        assert!((w_center[0] - 1.0).abs() < 1e-5);
+        assert!(w_center[1..].iter().all(|&w| w.abs() < 1e-5));
+
+        // Exact down corner snap
+        let w_down = eval_blend_2d_weights([0.0, -1.0], &pts, 1);
+        assert!((w_down[1] - 1.0).abs() < 1e-5);
+
+        // Midpoint between (0,0) and (0,1)
+        let w_mid = eval_blend_2d_weights([0.0, 0.5], &pts, 1);
+        let sum: f32 = w_mid.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        assert!(w_mid[0] > 0.25 && w_mid[2] > 0.25, "expected positive weights at center and up: {:?}", w_mid);
+    }
+
+    #[test]
+    fn vrc_fx_pose_runtime_blends_rotation_and_scale_dynamically() {
+        use crate::model::fbx_loader::{FbxNodeSummary, FbxSceneSummary};
+
+        let summary = FbxSceneSummary {
+            nodes: vec![
+                FbxNodeSummary {
+                    index: 0,
+                    parent: None,
+                    name: "Hips".into(),
+                    mesh_index: None,
+                    is_root: true,
+                    node_to_world: Mat4::IDENTITY,
+                },
+                FbxNodeSummary {
+                    index: 1,
+                    parent: Some(0),
+                    name: "tail_rotate".into(),
+                    mesh_index: None,
+                    is_root: false,
+                    node_to_world: Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+                },
+            ],
+        };
+
+        let clip_low = FxUnboundBoneClip {
+            curves: vec![(
+                (Some("Hips".to_string()), "tail_rotate".to_string()),
+                Some(Quat::IDENTITY),
+                Some(Vec3::splat(0.8)),
+            )],
+            morph_curves: vec![("Body_b".to_string(), "Breast_small".to_string(), 1.0)],
+        };
+        let clip_high = FxUnboundBoneClip {
+            curves: vec![(
+                (Some("Hips".to_string()), "tail_rotate".to_string()),
+                Some(Quat::from_rotation_x(90.0_f32.to_radians())),
+                Some(Vec3::splat(1.4)),
+            )],
+            morph_curves: vec![("Body_b".to_string(), "Breast_small".to_string(), 0.0)],
+        };
+
+        let graph = VrcFxPoseGraph {
+            default_params: HashMap::from([("TailScale".to_string(), 0.0)]),
+            referenced_params: HashSet::from(["TailScale".to_string()]),
+            roots: vec![FxMotionNode::Blend1D {
+                param: "TailScale".to_string(),
+                children: vec![
+                    (0.0, FxMotionNode::Clip(0)),
+                    (1.0, FxMotionNode::Clip(1)),
+                ],
+            }],
+            clips: vec![clip_low, clip_high],
+        };
+
+        let morph_lookup = HashMap::from([("breast_small [body_b]".to_string(), 42usize)]);
+        let mut rt = VrcFxPoseRuntime::compile(&graph, &summary, &morph_lookup, 0, Quat::IDENTITY)
+            .expect("runtime should compile");
+        assert!(rt.active_params().contains("TailScale"));
+
+        // Default param = 0.0 -> scale 0.8, angle ~0 deg, morph 1.0
+        let ov0 = rt.overrides();
+        assert_eq!(ov0.len(), 1);
+        assert_eq!(ov0[0].0, 1);
+        assert!((ov0[0].2.unwrap().x - 0.8).abs() < 1e-4);
+        assert!(ov0[0].1.unwrap().angle_between(Quat::IDENTITY) < 1e-3);
+        assert_eq!(rt.morph_overrides(), &[(42usize, 1.0)]);
+
+        // Update param = 0.5 -> scale 1.1, angle ~45 deg, morph 0.5
+        rt.set_parameters(&[("TailScale".to_string(), 0.5)]);
+        let ov1 = rt.overrides();
+        assert_eq!(ov1.len(), 1);
+        assert!((ov1[0].2.unwrap().x - 1.1).abs() < 1e-4);
+        let half_deg = ov1[0].1.unwrap().angle_between(Quat::IDENTITY).to_degrees();
+        assert!((half_deg - 45.0).abs() < 1.0, "expected ~45 deg, got {}", half_deg);
+        let mv1 = rt.morph_overrides();
+        assert_eq!(mv1.len(), 1);
+        assert!((mv1[0].1 - 0.5).abs() < 1e-4);
     }
 }

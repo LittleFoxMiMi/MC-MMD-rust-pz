@@ -294,18 +294,52 @@ pub(crate) struct PrefabNodeInput {
     pub geometry_to_world: Mat4,
 }
 
+/// 外部附加骨骼节点（用于 MergeArmature 服装/尾巴/兽耳的独立物理骨骼链）
+#[derive(Clone, Debug)]
+pub(crate) struct ExtraBoneInput {
+    pub name: String,
+    pub parent_node_index: usize,
+    pub node_to_world: Mat4,
+}
+
+/// 从外部 `.fbx` 提取的节点层级（用于注入尾巴/兽耳/裙摆骨骼并解析 PhysBone `rootTransform`）
+#[derive(Clone, Debug)]
+pub(crate) struct ExtractedPropNode {
+    pub index: usize,
+    pub name: String,
+    pub parent: Option<usize>,
+    pub is_root: bool,
+    pub is_mesh: bool,
+    pub node_to_world: Mat4,
+    pub node_path: Vec<String>,
+}
+
+/// 从外部 `.fbx` 提取的完整场景（节点树 + 网格列表）
+#[derive(Clone, Debug)]
+pub(crate) struct ExtractedPropScene {
+    pub nodes: Vec<ExtractedPropNode>,
+    pub meshes: Vec<ExtractedPropMesh>,
+}
+
 /// 从外部道具/服装 `.fbx` 提取的网格片段（支持刚性挂骨 `MeshFilter` 及 `MergeArmature` 蒙皮服装 `SkinnedMeshRenderer`）
 #[derive(Clone, Debug)]
 pub(crate) struct ExtractedPropMesh {
     pub node_name: String,
+    pub node_path: Vec<String>,
     pub mesh_name: String,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub parts: Vec<(u32, u32, i32)>,
+    pub part_material_names: Vec<String>,
     /// Skinned cluster bone names (in source FBX) & geometry-to-bone bind poses (after baking `g2w`)
     pub skin_bone_names: Vec<String>,
+    /// Source FBX node index for each skin cluster (disambiguates duplicate bone names like 9-tail chains)
+    pub skin_bone_node_indices: Vec<Option<usize>>,
+    /// Ancestor chain `(bone_name, inv_node_to_world)` from parent up to root for each skin bone,
+    /// used when a physics/skirt/hair/tail bone isn't present in the base avatar skeleton.
+    pub skin_bone_ancestors: Vec<Vec<(String, Mat4)>>,
     pub skin_bind_poses: Vec<Mat4>,
     pub bone_indices: Vec<[u16; 4]>,
     pub bone_weights: Vec<[f32; 4]>,
@@ -315,15 +349,70 @@ pub(crate) struct ExtractedPropMesh {
 
 /// 提取独立 `.fbx` 道具/服装文件中的所有网格（在 RH 米单位局部空间，支持刚性挂骨与蒙皮重映射）
 pub(crate) fn extract_prop_fbx_meshes(path: &Path) -> Result<Vec<ExtractedPropMesh>> {
+    Ok(extract_prop_fbx_scene(path)?.meshes)
+}
+
+/// 提取独立 `.fbx` 道具/服装文件的完整节点层级与网格
+pub(crate) fn extract_prop_fbx_scene(path: &Path) -> Result<ExtractedPropScene> {
     let scene = BridgeScene::load(path)?;
     let node_count = unsafe { ufbx_bridge_node_count(scene.ptr) };
     let mut node_names: Vec<String> = Vec::with_capacity(node_count);
+    let mut node_parents: Vec<Option<usize>> = Vec::with_capacity(node_count);
+    let mut node_is_root: Vec<bool> = Vec::with_capacity(node_count);
+    let mut node_is_mesh: Vec<bool> = Vec::with_capacity(node_count);
+    let mut node_worlds: Vec<Mat4> = Vec::with_capacity(node_count);
     for i in 0..node_count {
         let mut info = unsafe { std::mem::zeroed::<UfbxNodeInfo>() };
         if unsafe { ufbx_bridge_get_node(scene.ptr, i, &mut info) } != 0 {
             node_names.push(info.name.as_string());
+            node_parents.push(if info.parent_index >= 0 {
+                Some(info.parent_index as usize)
+            } else {
+                None
+            });
+            node_is_root.push(info.is_root != 0);
+            node_is_mesh.push(info.mesh_index >= 0);
+            node_worlds.push(Mat4::from_cols_array(&info.node_to_world));
         } else {
             node_names.push(String::new());
+            node_parents.push(None);
+            node_is_root.push(false);
+            node_is_mesh.push(false);
+            node_worlds.push(Mat4::IDENTITY);
+        }
+    }
+    let mut prop_nodes: Vec<ExtractedPropNode> = Vec::with_capacity(node_count);
+    for i in 0..node_count {
+        let mut path_segs = Vec::new();
+        let mut cur = Some(i);
+        let mut guard = 0;
+        while let Some(ci) = cur {
+            if ci >= node_names.len() || node_is_root[ci] || guard > 64 {
+                break;
+            }
+            path_segs.push(node_names[ci].clone());
+            cur = node_parents[ci];
+            guard += 1;
+        }
+        path_segs.reverse();
+        prop_nodes.push(ExtractedPropNode {
+            index: i,
+            name: node_names[i].clone(),
+            parent: node_parents[i],
+            is_root: node_is_root[i],
+            is_mesh: node_is_mesh[i],
+            node_to_world: node_worlds[i],
+            node_path: path_segs,
+        });
+    }
+    let mat_count = unsafe { ufbx_bridge_material_count(scene.ptr) };
+    let mut fbx_material_names: Vec<String> = Vec::with_capacity(mat_count);
+    for mi in 0..mat_count {
+        let mut minfo = unsafe { std::mem::zeroed::<UfbxMaterialInfo>() };
+        if unsafe { ufbx_bridge_get_material(scene.ptr, mi, &mut minfo) } != 0 {
+            fbx_material_names.push(minfo.name.as_string());
+        } else {
+            fbx_material_names.push(String::new());
         }
     }
     let mut out = Vec::new();
@@ -391,22 +480,51 @@ pub(crate) fn extract_prop_fbx_meshes(path: &Path) -> Result<Vec<ExtractedPropMe
             cp_to_verts.entry(rv.control_point).or_default().push(vi as u32);
         }
         let mut skin_bone_names = Vec::new();
+        let mut skin_bone_node_indices = Vec::new();
+        let mut skin_bone_ancestors = Vec::new();
         let mut skin_bind_poses = Vec::new();
         if has_skin {
             let raw_clusters = unsafe {
                 std::slice::from_raw_parts(mesh.raw.clusters, mesh.raw.cluster_count as usize)
             };
             skin_bone_names.reserve(raw_clusters.len());
+            skin_bone_node_indices.reserve(raw_clusters.len());
+            skin_bone_ancestors.reserve(raw_clusters.len());
             skin_bind_poses.reserve(raw_clusters.len());
             for cl in raw_clusters {
-                let bname = if cl.bone_node_index >= 0 && (cl.bone_node_index as usize) < node_names.len() {
-                    node_names[cl.bone_node_index as usize].clone()
+                let bidx_opt = if cl.bone_node_index >= 0
+                    && (cl.bone_node_index as usize) < node_names.len()
+                {
+                    Some(cl.bone_node_index as usize)
                 } else {
-                    String::new()
+                    None
                 };
+                let bname = bidx_opt
+                    .map(|bi| node_names[bi].clone())
+                    .unwrap_or_default();
+                let mut ancestors = Vec::new();
+                if let Some(bi) = bidx_opt {
+                    let mut cur = node_parents[bi];
+                    let mut guard = 0;
+                    while let Some(pi) = cur {
+                        if pi >= node_names.len() || node_is_root[pi] || guard > 64 {
+                            break;
+                        }
+                        let inv_w = if node_worlds[pi].determinant().abs() > 1e-12 {
+                            node_worlds[pi].inverse()
+                        } else {
+                            Mat4::IDENTITY
+                        };
+                        ancestors.push((node_names[pi].clone(), inv_w));
+                        cur = node_parents[pi];
+                        guard += 1;
+                    }
+                }
                 // Positions are already baked by `g2w`, so `baked_pos -> bone` is `geometry_to_bone * inv(g2w)`.
                 let g2b = Mat4::from_cols_array(&cl.geometry_to_bone) * inv_g2w;
                 skin_bone_names.push(bname);
+                skin_bone_node_indices.push(bidx_opt);
+                skin_bone_ancestors.push(ancestors);
                 skin_bind_poses.push(g2b);
             }
         }
@@ -488,26 +606,55 @@ pub(crate) fn extract_prop_fbx_meshes(path: &Path) -> Result<Vec<ExtractedPropMe
         } else {
             indices.extend_from_slice(raw_indices);
         }
-        let parts = raw_parts
+        let parts: Vec<(u32, u32, i32)> = raw_parts
             .iter()
             .map(|p| (p.begin_index, p.index_count, p.material_index))
             .collect();
+        let part_material_names: Vec<String> = raw_parts
+            .iter()
+            .map(|p| {
+                if p.material_index >= 0 && (p.material_index as usize) < fbx_material_names.len() {
+                    fbx_material_names[p.material_index as usize].clone()
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        let mut node_path = Vec::new();
+        let mut cur = Some(i);
+        let mut guard = 0;
+        while let Some(ci) = cur {
+            if ci >= node_names.len() || node_is_root[ci] || guard > 64 {
+                break;
+            }
+            node_path.push(node_names[ci].clone());
+            cur = node_parents[ci];
+            guard += 1;
+        }
+        node_path.reverse();
         out.push(ExtractedPropMesh {
             node_name: info.name.as_string(),
+            node_path,
             mesh_name: mesh.raw.name.as_string(),
             positions,
             normals,
             uvs,
             indices,
             parts,
+            part_material_names,
             skin_bone_names,
+            skin_bone_node_indices,
+            skin_bone_ancestors,
             skin_bind_poses,
             bone_indices,
             bone_weights,
             blendshapes,
         });
     }
-    Ok(out)
+    Ok(ExtractedPropScene {
+        nodes: prop_nodes,
+        meshes: out,
+    })
 }
 
 /// 可选覆盖项（供独立 `.fbx` 与 `.unitypackage` 共用）
@@ -547,6 +694,8 @@ pub struct FbxLoadOptions {
     pub extensions_override: Option<VrmExtensions>,
     /// 附加在 Prefab 骨骼节点上的外部网格（如独立 `.fbx` 道具或 `.asset` 网格）
     pub(crate) extra_meshes: Vec<ExtraMeshInput>,
+    /// 外部附加骨骼节点（如 MergeArmature 尾巴/兽耳/裙摆骨骼链）
+    pub(crate) extra_bones: Vec<ExtraBoneInput>,
 }
 
 struct ParsedNode {
@@ -641,6 +790,22 @@ where
             .collect(),
     };
     let options = resolver(&summary)?;
+
+    // 1b. 注入来自外部 MergeArmature FBX（尾巴/兽耳/裙摆等）的附加物理骨骼节点
+    for eb in &options.extra_bones {
+        let idx = nodes.len();
+        let parent = (eb.parent_node_index < idx).then_some(eb.parent_node_index);
+        nodes.push(ParsedNode {
+            index: idx,
+            name: eb.name.clone(),
+            parent,
+            mesh_index: None,
+            is_root: false,
+            has_bone: true,
+            node_to_world: eb.node_to_world,
+            geometry_to_world: eb.node_to_world,
+        });
+    }
 
     // 2. 人形骨骼映射（优先使用外部覆盖，其次启发式匹配）
     let humanoid = build_humanoid_mapping(&nodes, &options.humanoid_bone_overrides);

@@ -56,11 +56,16 @@ struct SpringJointRuntime {
     bone_axis: Vec3,
     rest_length: f32,
     init_local_rotation: Quat,
+    target_local_rotation: Quat,
+    last_written_local_rotation: Option<Quat>,
     hit_radius: f32,
     stiffness: f32,
     gravity_power: f32,
     gravity_dir: Vec3,
     drag_force: f32,
+    max_angle_rad: Option<f32>,
+    immobile: f32,
+    prev_bone_pos: Vec3,
     state: TailState,
 }
 
@@ -116,16 +121,29 @@ impl SpringBoneRuntime {
     pub fn reset(&mut self) { self.pending_reset=true; self.placement=None; }
     pub fn set_terminal_tail(&mut self, terminal_tail:bool) { self.terminal_tail=terminal_tail; }
     pub fn place(&mut self, placement: Mat4) {
-        if let Some(previous)=self.placement {
-            let delta=placement.inverse()*previous;
-            if delta.is_finite() { for chain in &mut self.chains { for joint in &mut chain.joints {
-                if matches!(joint.state.space,TailSpace::World) {
-                    joint.state.current_tail=delta.transform_point3(joint.state.current_tail);
-                    joint.state.prev_tail=delta.transform_point3(joint.state.prev_tail);
+        if let Some(previous) = self.placement {
+            let delta = placement.inverse() * previous;
+            if delta.is_finite() {
+                let jump_sq = delta.w_axis.truncate().length_squared();
+                if jump_sq > 100.0 {
+                    // Large teleport (>0.8m in one frame): reset spring tails instead of exploding
+                    self.pending_reset = true;
+                } else {
+                    for chain in &mut self.chains {
+                        for joint in &mut chain.joints {
+                            if matches!(joint.state.space, TailSpace::World) {
+                                joint.state.current_tail =
+                                    delta.transform_point3(joint.state.current_tail);
+                                joint.state.prev_tail =
+                                    delta.transform_point3(joint.state.prev_tail);
+                                joint.prev_bone_pos = delta.transform_point3(joint.prev_bone_pos);
+                            }
+                        }
+                    }
                 }
-            } } }
+            }
         }
-        self.placement=Some(placement);
+        self.placement = Some(placement);
     }
     pub fn process(&mut self, bones: &mut BoneManager, delta_time: f32) {
         if self.pending_reset {
@@ -153,28 +171,89 @@ impl SpringBoneRuntime {
                 let Some(transform) = bones.get_bone(joint.bone_index) else {
                     continue;
                 };
-                let current_tail = joint.state.current_world(bones);
-                let prev_tail = joint.state.prev_world(bones);
+                let mut current_tail = joint.state.current_world(bones);
+                let mut prev_tail = joint.state.prev_world(bones);
                 let bone_position = transform.position();
-                let parent_rotation = transform
+                let (parent_scale, parent_rotation) = transform
                     .parent_id()
                     .and_then(|index| bones.get_bone(index))
-                    .map(|parent| parent.rotation())
-                    .unwrap_or(Quat::IDENTITY);
+                    .map(|parent| {
+                        let (ps, pr, _) = parent.global_transform().to_scale_rotation_translation();
+                        (
+                            if ps.is_finite() { ps } else { Vec3::ONE },
+                            if pr.is_finite() { pr.normalize() } else { Quat::IDENTITY },
+                        )
+                    })
+                    .unwrap_or((Vec3::ONE, Quat::IDENTITY));
 
+                // Read live animated local rotation & scale from `local_transform()` (never overwritten
+                // by `set_global_transform`), so runtime FX sliders/BlendTrees smoothly steer SpringBone!
+                let (local_scale_raw, local_rot_raw, _) =
+                    transform.local_transform().to_scale_rotation_translation();
+                let local_scale = if local_scale_raw.is_finite() {
+                    local_scale_raw
+                } else {
+                    Vec3::ONE
+                };
+                let world_scale = parent_scale * local_scale;
+                let scale_factor =
+                    (world_scale.x.abs() + world_scale.y.abs() + world_scale.z.abs()) / 3.0;
+                if scale_factor <= 1e-4 {
+                    // Hidden via scale=0 (e.g. VRChat tail-count BlendTree): collapse cleanly without physics
+                    bones.set_global_transform(
+                        joint.bone_index,
+                        Mat4::from_scale_rotation_translation(Vec3::ZERO, parent_rotation, bone_position),
+                    );
+                    joint.prev_bone_pos = bone_position;
+                    continue;
+                }
+                if local_rot_raw.is_finite() && local_rot_raw.length_squared() > 1e-6 {
+                    let norm_local = local_rot_raw.normalize();
+                    let is_own_prev_write = joint
+                        .last_written_local_rotation
+                        .map(|prev| norm_local.dot(prev).abs() > 0.9999)
+                        .unwrap_or(false);
+                    if !is_own_prev_write {
+                        joint.target_local_rotation = norm_local;
+                    }
+                } else {
+                    joint.target_local_rotation = joint.init_local_rotation;
+                }
+                let target_local_rot = joint.target_local_rotation;
+                let effective_rest_length = (joint.rest_length * scale_factor).max(1e-5);
+
+                // VRChat PhysBones `immobile`: cancel `immobile` fraction of world/parent translation
+                // before Verlet integration so brisk walking doesn't whip immobile accessories.
+                let head_delta = bone_position - joint.prev_bone_pos;
+                if joint.immobile > 1e-4 && head_delta.is_finite() {
+                    let shift = head_delta * joint.immobile;
+                    current_tail += shift;
+                    prev_tail += shift;
+                }
+                joint.prev_bone_pos = bone_position;
+
+                // Short-bone inertia guard: cap carried-over per-tick Verlet velocity relative to
+                // `rest_length` so short ears/brooches never invert or explode during fast turns/hitches.
+                let raw_vel = current_tail - prev_tail;
+                let max_vel = effective_rest_length * 0.35;
+                let vel = if raw_vel.length_squared() > max_vel * max_vel {
+                    raw_vel.normalize_or_zero() * max_vel
+                } else {
+                    raw_vel
+                };
+
+                let rest_dir =
+                    (parent_rotation * target_local_rot * joint.bone_axis).normalize_or_zero();
                 let mut next_tail = current_tail
-                    + (current_tail - prev_tail) * (1.0 - joint.drag_force).powf(delta_time*60.0)
-                    + (parent_rotation * joint.init_local_rotation * joint.bone_axis)
-                        * (joint.stiffness * delta_time)
+                    + vel * (1.0 - joint.drag_force).powf(delta_time * 60.0)
+                    + rest_dir * (joint.stiffness * delta_time)
                     + joint.gravity_dir * (joint.gravity_power * delta_time);
 
                 let direction = (next_tail - bone_position).normalize_or_zero();
                 if direction.length_squared() <= 1e-6 {
-                    next_tail = bone_position
-                        + (parent_rotation * joint.init_local_rotation * joint.bone_axis)
-                            * joint.rest_length;
+                    next_tail = bone_position + rest_dir * effective_rest_length;
                 } else {
-                    next_tail = bone_position + direction * joint.rest_length;
+                    next_tail = bone_position + direction * effective_rest_length;
                 }
 
                 for &collider_index in &chain.collider_indices {
@@ -182,11 +261,32 @@ impl SpringBoneRuntime {
                         continue;
                     };
                     if let Some(pushed_tail) =
-                        collide_tail(bones, collider, joint.hit_radius, next_tail)
+                        collide_tail(bones, collider, joint.hit_radius * scale_factor, next_tail)
                     {
                         let corrected_dir = (pushed_tail - bone_position).normalize_or_zero();
                         if corrected_dir.length_squared() > 1e-6 {
-                            next_tail = bone_position + corrected_dir * joint.rest_length;
+                            next_tail = bone_position + corrected_dir * effective_rest_length;
+                        }
+                    }
+                }
+
+                // Cone angle limit (`VRCPhysBone` `limitType` + `maxAngleX`/`maxAngleZ`)
+                if let Some(max_angle) = joint.max_angle_rad {
+                    if rest_dir.length_squared() > 1e-6 {
+                        let dir = (next_tail - bone_position).normalize_or_zero();
+                        let cos_angle = dir.dot(rest_dir).clamp(-1.0, 1.0);
+                        let cos_limit = max_angle.cos();
+                        if cos_angle < cos_limit {
+                            let tangent = dir - rest_dir * cos_angle;
+                            let tangent_dir = if tangent.length_squared() > 1e-8 {
+                                tangent.normalize()
+                            } else {
+                                rest_dir.any_orthonormal_vector()
+                            };
+                            let clamped_dir = (rest_dir * cos_limit
+                                + tangent_dir * max_angle.sin())
+                            .normalize();
+                            next_tail = bone_position + clamped_dir * effective_rest_length;
                         }
                     }
                 }
@@ -194,14 +294,20 @@ impl SpringBoneRuntime {
                 let world_rotation = world_rotation_from_tail(
                     bones,
                     joint.bone_index,
-                    joint.init_local_rotation,
+                    target_local_rot,
                     joint.bone_axis,
                     next_tail,
                 );
                 bones.set_global_transform(
                     joint.bone_index,
-                    Mat4::from_rotation_translation(world_rotation, bone_position),
+                    Mat4::from_scale_rotation_translation(world_scale, world_rotation, bone_position),
                 );
+                let written_local = (parent_rotation.inverse() * world_rotation).normalize();
+                joint.last_written_local_rotation = if written_local.is_finite() {
+                    Some(written_local)
+                } else {
+                    None
+                };
                 joint.state.advance(current_tail, next_tail, bones);
             }
         }
@@ -291,11 +397,16 @@ fn resolve_joint(
         bone_axis: local_child_position.normalize(),
         rest_length,
         init_local_rotation,
+        target_local_rotation: init_local_rotation,
+        last_written_local_rotation: None,
         hit_radius: joint.hit_radius,
         stiffness: joint.stiffness,
         gravity_power: joint.gravity_power,
         gravity_dir: Vec3::from_array(joint.gravity_dir).normalize_or_zero(),
         drag_force: joint.drag_force.clamp(0.0, 1.0),
+        max_angle_rad: joint.max_angle_rad.filter(|a| a.is_finite() && *a > 0.0),
+        immobile: joint.immobile.clamp(0.0, 1.0),
+        prev_bone_pos: bone.position(),
         state,
     })
 }
@@ -506,6 +617,8 @@ mod tests {
                         gravity_power: 0.0,
                         gravity_dir: [0.0, -1.0, 0.0],
                         drag_force: 0.2,
+                        max_angle_rad: None,
+                        immobile: 0.0,
                     },
                     SpringBoneJoint {
                         node: 2,
@@ -514,6 +627,8 @@ mod tests {
                         gravity_power: 0.0,
                         gravity_dir: [0.0, -1.0, 0.0],
                         drag_force: 0.2,
+                        max_angle_rad: None,
+                        immobile: 0.0,
                     },
                 ],
                 collider_groups: vec![0],
@@ -535,5 +650,92 @@ mod tests {
         assert_eq!(runtime.len(), 1);
         let bone = bones.get_bone(1).unwrap();
         assert!(bone.rotation().length_squared() > 0.0);
+    }
+
+    #[test]
+    fn cone_angle_limit_should_clamp_swing_within_max_angle() {
+        let mut bones = build_chain_bones();
+        let max_rad = 20.0_f32.to_radians();
+        let runtime_data = SpringBoneData {
+            springs: vec![SpringBoneSpring {
+                joints: vec![SpringBoneJoint {
+                    node: 1,
+                    hit_radius: 0.0,
+                    stiffness: 0.1,
+                    gravity_power: 100.0,
+                    gravity_dir: [1.0, 0.0, 0.0],
+                    drag_force: 0.1,
+                    max_angle_rad: Some(max_rad),
+                    immobile: 0.0,
+                }],
+                collider_groups: Vec::new(),
+                center: None,
+            }],
+            colliders: Vec::new(),
+            collider_groups: Vec::new(),
+        };
+
+        let mut runtime = SpringBoneRuntime::new(runtime_data, &bones);
+        for _ in 0..30 {
+            runtime.process(&mut bones, 1.0 / 60.0);
+        }
+        let dir = (bones.get_bone(2).unwrap().position() - bones.get_bone(1).unwrap().position())
+            .normalize();
+        let angle = dir.dot(Vec3::Y).clamp(-1.0, 1.0).acos();
+        assert!(
+            angle <= max_rad + 1e-3,
+            "angle {:.3} rad exceeded limit {:.3} rad",
+            angle,
+            max_rad
+        );
+    }
+
+    #[test]
+    fn immobile_should_cancel_world_translation_inertia() {
+        let mut bones_immobile = build_chain_bones();
+        let mut bones_free = build_chain_bones();
+        let make_data = |immobile: f32| SpringBoneData {
+            springs: vec![SpringBoneSpring {
+                joints: vec![SpringBoneJoint {
+                    node: 1,
+                    hit_radius: 0.0,
+                    stiffness: 0.2,
+                    gravity_power: 0.0,
+                    gravity_dir: [0.0, -1.0, 0.0],
+                    drag_force: 0.1,
+                    max_angle_rad: None,
+                    immobile,
+                }],
+                collider_groups: Vec::new(),
+                center: None,
+            }],
+            colliders: Vec::new(),
+            collider_groups: Vec::new(),
+        };
+
+        let mut rt_immobile = SpringBoneRuntime::new(make_data(1.0), &bones_immobile);
+        let mut rt_free = SpringBoneRuntime::new(make_data(0.0), &bones_free);
+
+        rt_immobile.place(Mat4::IDENTITY);
+        rt_immobile.process(&mut bones_immobile, 1.0 / 60.0);
+        rt_free.place(Mat4::IDENTITY);
+        rt_free.process(&mut bones_free, 1.0 / 60.0);
+
+        let moved = Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
+        rt_immobile.place(moved);
+        rt_immobile.process(&mut bones_immobile, 1.0 / 60.0);
+        rt_free.place(moved);
+        rt_free.process(&mut bones_free, 1.0 / 60.0);
+
+        let dir_imm = (bones_immobile.get_bone(2).unwrap().position()
+            - bones_immobile.get_bone(1).unwrap().position())
+        .normalize();
+        let dir_free = (bones_free.get_bone(2).unwrap().position()
+            - bones_free.get_bone(1).unwrap().position())
+        .normalize();
+        let ang_imm = dir_imm.dot(Vec3::Y).clamp(-1.0, 1.0).acos();
+        let ang_free = dir_free.dot(Vec3::Y).clamp(-1.0, 1.0).acos();
+        assert!(ang_imm < 1e-3, "immobile=1.0 should not deflect on walk, got {}", ang_imm);
+        assert!(ang_free > 0.1, "immobile=0.0 should deflect on walk, got {}", ang_free);
     }
 }

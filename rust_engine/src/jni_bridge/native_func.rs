@@ -3600,7 +3600,7 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
 /// 没有子骨骼时沿眼骨骼到模型中心的方向给出一个短的稳定回退。
 #[no_mangle]
 pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetEyeBoneTailMidpoint(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     model: jlong,
     out: jni::objects::JFloatArray,
@@ -4189,6 +4189,42 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
     env.new_string(json_str)
         .map(|s| s.into_raw())
         .unwrap_or(ptr::null_mut())
+}
+
+/// 批量同步 VRChat Avatar 3.0 运行时参数（驱动 FX / Modular Avatar BlendTree 骨骼姿态）
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVRChatParameters(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    names: jni::objects::JObjectArray,
+    values: JFloatArray,
+) {
+    let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return;
+    };
+    let Ok(name_len) = env.get_array_length(&names) else {
+        return;
+    };
+    let Ok(val_len) = env.get_array_length(&values) else {
+        return;
+    };
+    let count = name_len.min(val_len).max(0) as usize;
+    let mut vals = vec![0.0f32; count];
+    if count > 0 && env.get_float_array_region(&values, 0, &mut vals).is_err() {
+        return;
+    }
+    let mut updates: Vec<(String, f32)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let Ok(obj) = env.get_object_array_element(&names, i as i32) else {
+            continue;
+        };
+        let jstr = JString::from(obj);
+        if let Ok(s) = env.get_string(&jstr) {
+            updates.push((s.to_string_lossy().into_owned(), vals[i]));
+        };
+    }
+    model.lock().unwrap().set_vrc_parameters(&updates);
 }
 
 /// 查询模型是否为 VRM 格式

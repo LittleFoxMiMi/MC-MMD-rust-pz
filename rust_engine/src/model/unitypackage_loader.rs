@@ -21,9 +21,9 @@ use image::GenericImageView;
 use serde_json::json;
 
 use super::fbx_loader::{
-    build_model_from_prefab_scene, extract_prop_fbx_meshes, load_fbx_with_resolver,
-    ExternalMaterial, ExtraMeshInput, FbxLoadOptions, FbxNodeSummary, FbxSceneSummary,
-    PrefabNodeInput, VrcAvatarHints,
+    build_model_from_prefab_scene, extract_prop_fbx_meshes, extract_prop_fbx_scene,
+    load_fbx_with_resolver, ExternalMaterial, ExtraBoneInput, ExtraMeshInput, FbxLoadOptions,
+    FbxNodeSummary, FbxSceneSummary, PrefabNodeInput, VrcAvatarHints,
 };
 use super::modular_avatar::{
     analyze_modular_avatar, compute_bone_proxy_world_mat, expand_nested_prefabs,
@@ -36,8 +36,9 @@ use super::unity_ids::{hierarchy_file_id, named_asset_file_id};
 use super::unity_mesh::parse_unity_yaml_mesh_file;
 use super::unity_yaml::{parse_unity_documents, parse_yaml_single, UnityDocument, UnityRef, YamlValue};
 use super::vrc_avatar_extras::{
-    build_vrc_physics_and_constraints, find_vrc_descriptor_menu_and_params, parse_vrc_menu_plan,
-    serialize_vrc_menu_json, ParsedVrcMenuPlan,
+    build_vrc_physics_and_constraints, build_vrc_physics_and_constraints_with_ext,
+    find_vrc_descriptor_menu_and_params, parse_vrc_menu_plan, serialize_vrc_menu_json,
+    ParsedVrcMenuPlan,
 };
 use crate::{MmdError, Result};
 
@@ -262,10 +263,14 @@ fn load_unitypackage_from_fbx(
     // Parse all referenced `.mat` / `.asset` material files and find all referenced texture GUIDs
     let mut parsed_mats: HashMap<String, UnityMaterialRaw> = HashMap::new();
 
-    // Also include external prop/outfit FBX / Unity YAML Mesh GUIDs referenced by MeshFilters / SkinnedMeshRenderers
+    // Also include external prop/outfit FBX / Unity YAML Mesh GUIDs referenced by
+    // MeshFilters (33), SkinnedMeshRenderers (137), and nested FBX PrefabInstances (1001).
     for (_, docs) in prefab_docs_chain {
         for doc in docs {
-            if !doc.stripped && (doc.class_id == 33 || doc.class_id == 137) {
+            if doc.stripped {
+                continue;
+            }
+            if doc.class_id == 33 || doc.class_id == 137 {
                 if let Some(mref) = doc.body.get("m_Mesh").and_then(YamlValue::as_unity_ref) {
                     if let Some(ref mg) = mref.guid {
                         if mg != fbx_guid
@@ -277,6 +282,30 @@ fn load_unitypackage_from_fbx(
                                     .unwrap_or(false))
                         {
                             needed_binary_guids.insert(mg.clone());
+                        }
+                    }
+                }
+            } else if doc.class_id == 1001 {
+                if let Some(src) = doc
+                    .body
+                    .get("m_SourcePrefab")
+                    .and_then(YamlValue::as_unity_ref)
+                {
+                    if let Some(ref sg) = src.guid {
+                        if sg != fbx_guid
+                            && index
+                                .guid_to_path
+                                .get(sg)
+                                .map(|p| p.to_ascii_lowercase().ends_with(".fbx"))
+                                .unwrap_or(false)
+                        {
+                            needed_binary_guids.insert(sg.clone());
+                            if let Some(ext_meta_txt) = index.guid_to_meta.get(sg) {
+                                let ext_meta = parse_fbx_meta(ext_meta_txt);
+                                for mg in ext_meta.external_materials.values() {
+                                    referenced_mat_guids.insert(mg.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -310,8 +339,9 @@ fn load_unitypackage_from_fbx(
     // Single-pass FBX load with unitypackage resolver callback
     let mut resolved_menu_plan: Option<ParsedVrcMenuPlan> = None;
     let mut resolved_mat_guid_map: HashMap<String, usize> = HashMap::new();
+    let mut resolved_aug_summary: Option<FbxSceneSummary> = None;
     let mut model = load_fbx_with_resolver(fbx_disk_path, |summary| {
-        let (opts, plan, mat_map) = build_fbx_options_from_package(
+        let (opts, plan, mat_map, aug_summary) = build_fbx_options_from_package(
             summary,
             index,
             fbx_guid,
@@ -325,10 +355,51 @@ fn load_unitypackage_from_fbx(
         )?;
         resolved_menu_plan = Some(plan);
         resolved_mat_guid_map = mat_map;
+        resolved_aug_summary = Some(aug_summary);
         Ok(opts)
     })?;
 
     if let Some(ref plan) = resolved_menu_plan {
+        if let Some(ref aug_summary) = resolved_aug_summary {
+            let mut basis_flipped_y = false;
+            for (ni, node) in aug_summary.nodes.iter().enumerate() {
+                let nx = node.node_to_world.w_axis.x;
+                if nx.abs() > 0.05 {
+                    if let Some(bone) =
+                        model.bone_manager.get_bone(ni + super::vrm_skeleton::VIRTUAL_BONE_COUNT)
+                    {
+                        if bone.initial_position.x * nx < -1e-3 {
+                            basis_flipped_y = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            let basis_rot = if basis_flipped_y {
+                Quat::from_rotation_y(std::f32::consts::PI)
+            } else {
+                Quat::IDENTITY
+            };
+            let mut morph_lookup: HashMap<String, usize> = HashMap::new();
+            for mi in 0..model.morph_manager.morph_count() {
+                if let Some(m) = model.morph_manager.get_morph(mi) {
+                    morph_lookup.insert(m.name.to_ascii_lowercase(), mi);
+                }
+            }
+            model.vrc_fx_pose = super::vrc_avatar_extras::VrcFxPoseRuntime::compile(
+                &plan.fx_pose_graph,
+                aug_summary,
+                &morph_lookup,
+                super::vrm_skeleton::VIRTUAL_BONE_COUNT,
+                basis_rot,
+            );
+            if model.vrc_fx_pose.is_some() {
+                model.begin_animation();
+                model.update_morph_animation();
+                model.update_node_animation(false);
+                model.update_node_animation(true);
+            }
+        }
         model.vrc_menu_json = serialize_vrc_menu_json(
             &model,
             plan,
@@ -803,6 +874,19 @@ fn discover_candidate_prefabs(index: &PackageIndex) -> Vec<UnityPackagePrefabInf
         {
             score -= 30;
         }
+        // Slightly penalize reduced/stripped avatar variants (e.g. "kaguya limit", "kaguya none", "lite")
+        let name_lower = name.to_ascii_lowercase();
+        let is_reduced_variant = name_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "limit" | "limited" | "lite" | "light" | "poor" | "none" | "minimal" | "empty" | "nude" | "naked"
+                )
+            });
+        if is_reduced_variant {
+            score -= 10;
+        }
         // Prefer shallower paths (main avatar prefabs usually sit near the top of the folder)
         let depth = path.matches('/').count() as i32;
         score -= depth;
@@ -839,7 +923,12 @@ fn discover_candidate_prefabs(index: &PackageIndex) -> Vec<UnityPackagePrefabInf
         });
     }
 
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     out
 }
 
@@ -1008,6 +1097,18 @@ fn collect_prefab_variant_chain(index: &PackageIndex, leaf_guid: &str) -> Vec<St
             let docs = parse_unity_documents(txt);
             for doc in docs {
                 if doc.class_id == 1001 {
+                    // Only a root PrefabInstance (m_TransformParent == 0) is a Prefab Variant parent;
+                    // non-zero m_TransformParent indicates a nested child prefab (outfit/accessory/gimmick).
+                    let parent_tr_fid = doc
+                        .body
+                        .get("m_Modification")
+                        .and_then(|m| m.get("m_TransformParent"))
+                        .and_then(YamlValue::as_unity_ref)
+                        .map(|r| r.file_id)
+                        .unwrap_or(0);
+                    if parent_tr_fid != 0 {
+                        continue;
+                    }
                     if let Some(src) = doc.body.get("m_SourcePrefab").and_then(YamlValue::as_unity_ref) {
                         if let Some(ref sg) = src.guid {
                             if index
@@ -1813,7 +1914,7 @@ fn build_fbx_options_from_package(
     extracted_paths: &HashMap<String, PathBuf>,
     cache_dir: &Path,
     display_name: &str,
-) -> Result<(FbxLoadOptions, ParsedVrcMenuPlan, HashMap<String, usize>)> {
+) -> Result<(FbxLoadOptions, ParsedVrcMenuPlan, HashMap<String, usize>, FbxSceneSummary)> {
     // 1. Build Unity fileID -> FBX node name table
     let fid_to_node = build_fbx_file_id_table(summary, fbx_meta);
 
@@ -2150,12 +2251,12 @@ fn build_fbx_options_from_package(
         }
     }
 
-    let inactive_nodes: HashSet<String> = node_active
+    let mut inactive_nodes: HashSet<String> = node_active
         .into_iter()
         .filter_map(|(n, active)| (!active).then_some(n))
         .collect();
 
-    let menu_plan = parse_vrc_menu_plan(
+    let mut menu_plan = parse_vrc_menu_plan(
         prefab_docs_chain,
         &index.guid_to_path,
         &index.guid_to_text,
@@ -2163,6 +2264,24 @@ fn build_fbx_options_from_package(
         &blendshape_overrides,
         ma_plan.present.then_some(ma_plan),
     );
+
+    // Apply VRC toggle default-state visibility (e.g. `kaguya aburaage` defaults to 0 with its OFF
+    // clip hiding `aburaage_open`, while `keep_inactive_nodes` keeps it toggleable in the menu).
+    for ctrl in &menu_plan.controls {
+        if ctrl.kind != "toggle" {
+            continue;
+        }
+        let default_on = ctrl.default_value > 0.5;
+        for (node_name, on_vis, off_vis) in &ctrl.node_ops {
+            let def_vis = if default_on { *on_vis } else { *off_vis };
+            if !def_vis {
+                inactive_nodes.insert(node_name.clone());
+                if *on_vis || *off_vis {
+                    menu_plan.keep_inactive_nodes.insert(node_name.clone());
+                }
+            }
+        }
+    }
 
     // Pre-register every alternate swap material referenced by menu controls / MA in deterministic order
     // so its runtime `material_id` is stable across launches for lock-free runtime swapping.
@@ -2188,14 +2307,7 @@ fn build_fbx_options_from_package(
         }
     }
 
-    let extensions_override = build_vrc_physics_and_constraints(
-        summary,
-        prefab_docs_chain,
-        fbx_guid,
-        &fid_to_node,
-    );
-
-    let extra_meshes = collect_fbx_prefab_prop_meshes(
+    let (extra_meshes, extra_bones, ext_fbx_fid_to_node_idx) = collect_fbx_prefab_prop_meshes(
         summary,
         index,
         fbx_guid,
@@ -2208,6 +2320,32 @@ fn build_fbx_options_from_package(
         &menu_plan.keep_inactive_nodes,
         &extracted_paths,
         &mut ensure_mat,
+    );
+
+    let augmented_summary = if extra_bones.is_empty() {
+        summary.clone()
+    } else {
+        let mut nodes = summary.nodes.clone();
+        for eb in &extra_bones {
+            let idx = nodes.len();
+            nodes.push(FbxNodeSummary {
+                index: idx,
+                name: eb.name.clone(),
+                parent: (eb.parent_node_index < idx).then_some(eb.parent_node_index),
+                mesh_index: None,
+                is_root: false,
+                node_to_world: eb.node_to_world,
+            });
+        }
+        FbxSceneSummary { nodes }
+    };
+
+    let extensions_override = build_vrc_physics_and_constraints_with_ext(
+        &augmented_summary,
+        prefab_docs_chain,
+        fbx_guid,
+        &fid_to_node,
+        &ext_fbx_fid_to_node_idx,
     );
 
     let has_hints = vrc_hints.view_position.is_some()
@@ -2232,9 +2370,10 @@ fn build_fbx_options_from_package(
         model_name_override: Some(display_name.to_string()),
         extensions_override,
         extra_meshes,
+        extra_bones,
     };
 
-    Ok((opts, menu_plan, mat_guid_to_ext_idx))
+    Ok((opts, menu_plan, mat_guid_to_ext_idx, augmented_summary))
 }
 
 fn propagate_static_blendshape_syncs(
@@ -2323,7 +2462,7 @@ fn collect_fbx_prefab_prop_meshes<F>(
     keep_inactive_nodes: &HashSet<String>,
     extracted_paths: &HashMap<String, PathBuf>,
     ensure_mat: &mut F,
-) -> Vec<ExtraMeshInput>
+) -> (Vec<ExtraMeshInput>, Vec<ExtraBoneInput>, HashMap<(String, i64), usize>)
 where
     F: FnMut(&str) -> Option<usize>,
 {
@@ -2362,6 +2501,7 @@ where
     let mut go_mesh_renderer: HashMap<i64, &UnityDocument> = HashMap::new();
     let mut mesh_filters: Vec<&UnityDocument> = Vec::new();
     let mut external_smrs: Vec<&UnityDocument> = Vec::new();
+    let mut external_fbx_instances: Vec<(&UnityDocument, String)> = Vec::new();
 
     for (_, docs) in prefab_docs_chain {
         for doc in docs {
@@ -2422,13 +2562,32 @@ where
                         }
                     }
                 }
+                1001 => {
+                    if let Some(src) = doc
+                        .body
+                        .get("m_SourcePrefab")
+                        .and_then(YamlValue::as_unity_ref)
+                    {
+                        if let Some(ref sg) = src.guid {
+                            if sg != primary_fbx_guid
+                                && index
+                                    .guid_to_path
+                                    .get(sg)
+                                    .map(|p| p.to_ascii_lowercase().ends_with(".fbx"))
+                                    .unwrap_or(false)
+                            {
+                                external_fbx_instances.push((doc, sg.clone()));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    if mesh_filters.is_empty() && external_smrs.is_empty() {
-        return Vec::new();
+    if mesh_filters.is_empty() && external_smrs.is_empty() && external_fbx_instances.is_empty() {
+        return (Vec::new(), Vec::new(), HashMap::new());
     }
 
     // Helper: resolve a `ModularAvatarBoneProxy` target to an FBX node index
@@ -2567,6 +2726,8 @@ where
 
     let mut prop_fbx_cache: HashMap<String, Vec<super::fbx_loader::ExtractedPropMesh>> = HashMap::new();
     let mut out = Vec::new();
+    let mut extra_bones: Vec<ExtraBoneInput> = Vec::new();
+    let mut ext_fbx_fid_to_node_idx: HashMap<(String, i64), usize> = HashMap::new();
 
     // 1. Rigid bone-mounted prop MeshFilters
     for mf in mesh_filters {
@@ -2623,7 +2784,7 @@ where
     }
 
     // 2. External SkinnedMeshRenderers (e.g. Modular Avatar `MergeArmature` outfits or `BoneProxy` skinned accessories)
-    for smr in external_smrs {
+    for smr in &external_smrs {
         if smr.body.get_bool("m_Enabled") == Some(false) {
             continue;
         }
@@ -2771,11 +2932,25 @@ where
                 (begin, count, m)
             })
             .collect();
-        let skin_bones: Vec<usize> = chosen
-            .skin_bone_names
-            .iter()
-            .map(|bn| map_outfit_bone(bn).unwrap_or(fallback_bone_idx))
-            .collect();
+        let mut skin_bones: Vec<usize> = Vec::with_capacity(chosen.skin_bone_names.len());
+        let mut skin_bind_poses: Vec<Mat4> = Vec::with_capacity(chosen.skin_bind_poses.len());
+        for (ci, bn) in chosen.skin_bone_names.iter().enumerate() {
+            let orig_bp = chosen.skin_bind_poses.get(ci).copied().unwrap_or(Mat4::IDENTITY);
+            if let Some(idx) = map_outfit_bone(bn) {
+                skin_bones.push(idx);
+                skin_bind_poses.push(orig_bp);
+            } else if let Some((idx, anc_inv_w)) = chosen
+                .skin_bone_ancestors
+                .get(ci)
+                .and_then(|ancs| ancs.iter().find_map(|(an, inv_w)| map_outfit_bone(an).map(|i| (i, *inv_w))))
+            {
+                skin_bones.push(idx);
+                skin_bind_poses.push(anc_inv_w);
+            } else {
+                skin_bones.push(fallback_bone_idx);
+                skin_bind_poses.push(orig_bp);
+            }
+        }
 
         out.push(ExtraMeshInput {
             node_index: fallback_bone_idx,
@@ -2788,14 +2963,370 @@ where
             indices: chosen.indices.clone(),
             parts,
             skin_bones,
-            skin_bind_poses: chosen.skin_bind_poses.clone(),
+            skin_bind_poses,
             bone_indices: chosen.bone_indices.clone(),
             bone_weights: chosen.bone_weights.clone(),
             blendshapes: chosen.blendshapes.clone(),
         });
     }
 
-    out
+    // 3. External FBX `PrefabInstance`s (class 1001) inside nested outfit/accessory/ear/tail prefabs
+    //    where the FBX was never unpacked into explicit `SkinnedMeshRenderer` (class 137) docs.
+    if !external_fbx_instances.is_empty() {
+        let map_outfit_bone = |raw_name: &str| -> Option<usize> {
+            for ma in &ma_plan.merge_armatures {
+                if let Some(stripped) = strip_merge_armature_affixes(raw_name, &ma.prefix, &ma.suffix) {
+                    if let Some(&idx) = node_name_to_idx.get(stripped) {
+                        return Some(idx);
+                    }
+                    if let Some(&idx) = norm_name_to_idx.get(&normalize_ma_bone_name(stripped)) {
+                        return Some(idx);
+                    }
+                }
+            }
+            if let Some(&idx) = node_name_to_idx.get(raw_name) {
+                return Some(idx);
+            }
+            norm_name_to_idx.get(&normalize_ma_bone_name(raw_name)).copied()
+        };
+
+        let mut handled_smr_guids: HashSet<String> = HashSet::new();
+        for smr in &external_smrs {
+            if let Some(g) = smr
+                .body
+                .get("m_Mesh")
+                .and_then(YamlValue::as_unity_ref)
+                .and_then(|r| r.guid)
+            {
+                handled_smr_guids.insert(g);
+            }
+        }
+
+        let mut seen_ext_fbx: HashSet<String> = HashSet::new();
+        for (pi_doc, ext_fbx_guid) in external_fbx_instances {
+            if handled_smr_guids.contains(&ext_fbx_guid) || !seen_ext_fbx.insert(ext_fbx_guid.clone()) {
+                continue;
+            }
+            let Some(disk_path) = extracted_paths.get(&ext_fbx_guid) else {
+                continue;
+            };
+            let Ok(ext_scene) = extract_prop_fbx_scene(disk_path) else {
+                continue;
+            };
+            let meshes = &ext_scene.meshes;
+            if meshes.is_empty() {
+                continue;
+            }
+
+            let ext_meta = index
+                .guid_to_meta
+                .get(&ext_fbx_guid)
+                .map(|s| parse_fbx_meta(s))
+                .unwrap_or_default();
+
+            // Build fileID -> mesh node name table for this external FBX
+            let mut ext_fid_to_node: HashMap<i64, String> = HashMap::new();
+            for comp in ["GameObject", "Transform", "Animator"] {
+                ext_fid_to_node.insert(hierarchy_file_id(comp, &[]), "<ROOT>".to_string());
+            }
+            for (&fid, name) in &ext_meta.recycle_id_to_name {
+                ext_fid_to_node.insert(fid, name.clone());
+            }
+            for m in meshes {
+                let segs: Vec<&str> = m.node_path.iter().map(|s| s.as_str()).collect();
+                for comp in ["GameObject", "Transform", "SkinnedMeshRenderer", "MeshRenderer"] {
+                    if !segs.is_empty() {
+                        ext_fid_to_node.insert(hierarchy_file_id(comp, &segs), m.node_name.clone());
+                        if segs.len() > 1 {
+                            ext_fid_to_node
+                                .insert(hierarchy_file_id(comp, &segs[1..]), m.node_name.clone());
+                        }
+                    }
+                    ext_fid_to_node
+                        .insert(hierarchy_file_id(comp, &[m.node_name.as_str()]), m.node_name.clone());
+                }
+            }
+
+            // Apply `m_Modifications` targeting `ext_fbx_guid`: inner `pi_doc` first, then outer overrides
+            let mut ext_node_active: HashMap<String, bool> = HashMap::new();
+            let mut ext_node_mats: HashMap<String, HashMap<usize, usize>> = HashMap::new();
+            let mut apply_mods_from = |doc: &UnityDocument| {
+                let Some(mods) = doc
+                    .body
+                    .get("m_Modification")
+                    .and_then(|m| m.get("m_Modifications"))
+                    .and_then(YamlValue::as_seq)
+                else {
+                    return;
+                };
+                for m in mods {
+                    let Some(tgt) = m.get("target").and_then(YamlValue::as_unity_ref) else {
+                        continue;
+                    };
+                    if tgt.guid.as_deref() != Some(ext_fbx_guid.as_str()) {
+                        continue;
+                    }
+                    let Some(nname) = ext_fid_to_node.get(&tgt.file_id) else {
+                        continue;
+                    };
+                    let prop = m.get_str("propertyPath").unwrap_or("");
+                    if prop == "m_IsActive" || prop == "m_Enabled" {
+                        if let Some(b) = m.get_bool("value") {
+                            ext_node_active.insert(nname.clone(), b);
+                        }
+                    } else if let Some(slot_str) = prop
+                        .strip_prefix("m_Materials.Array.data[")
+                        .and_then(|s| s.strip_suffix(']'))
+                    {
+                        if let Ok(slot) = slot_str.parse::<usize>() {
+                            if let Some(mat_guid) = m
+                                .get("objectReference")
+                                .and_then(YamlValue::as_unity_ref)
+                                .and_then(|r| r.guid)
+                            {
+                                if let Some(ext_idx) = ensure_mat(&mat_guid) {
+                                    ext_node_mats
+                                        .entry(nname.clone())
+                                        .or_default()
+                                        .insert(slot, ext_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            apply_mods_from(pi_doc);
+            for (_, docs) in prefab_docs_chain {
+                for doc in docs {
+                    if !doc.stripped && doc.class_id == 1001 && !std::ptr::eq(doc, pi_doc) {
+                        apply_mods_from(doc);
+                    }
+                }
+            }
+
+            // Check parent transform hierarchy active state & optional host bone
+            let parent_tr_fid = pi_doc
+                .body
+                .get("m_Modification")
+                .and_then(|m| m.get("m_TransformParent"))
+                .and_then(YamlValue::as_unity_ref)
+                .map(|r| r.file_id)
+                .unwrap_or(0);
+            let mut parent_active = true;
+            let mut host_bone_idx = root_fbx_idx;
+            let mut cur_tr = parent_tr_fid;
+            for _ in 0..48 {
+                if cur_tr == 0 {
+                    break;
+                }
+                if let Some(&gid) = tr_to_go.get(&cur_tr) {
+                    if ma_plan.excluded_go_fids.contains(&gid)
+                        || ma_hidden_go_fids.contains(&gid)
+                        || go_active.get(&gid) == Some(&false)
+                    {
+                        parent_active = false;
+                    }
+                    if host_bone_idx == root_fbx_idx {
+                        if let Some(&fidx) = local_fid_to_fbx_idx.get(&gid) {
+                            host_bone_idx = fidx;
+                        }
+                    }
+                }
+                if host_bone_idx == root_fbx_idx {
+                    if let Some(&fidx) = local_fid_to_fbx_idx.get(&cur_tr) {
+                        host_bone_idx = fidx;
+                    }
+                }
+                let Some(&pt) = tr_father.get(&cur_tr) else {
+                    break;
+                };
+                cur_tr = pt;
+            }
+
+            let root_active = parent_active && ext_node_active.get("<ROOT>").copied().unwrap_or(true);
+            let world_mat = if host_bone_idx != root_fbx_idx {
+                summary.nodes[host_bone_idx].node_to_world
+            } else {
+                Mat4::IDENTITY
+            };
+
+            let any_kept_mesh = meshes.iter().any(|chosen| {
+                if ma_plan.excluded_node_names.contains(&chosen.node_name) {
+                    return false;
+                }
+                let is_active = root_active
+                    && ext_node_active.get(&chosen.node_name).copied().unwrap_or(true)
+                    && !inactive_nodes.contains(&chosen.node_name);
+                is_active || keep_inactive_nodes.contains(&chosen.node_name)
+            });
+            if !any_kept_mesh {
+                continue;
+            }
+
+            // Map every non-mesh node in `ext_scene.nodes` to either an existing base avatar bone
+            // (via `map_outfit_bone`) or a newly injected `ExtraBoneInput` under its mapped parent,
+            // so tail/ear/skirt PhysBones get real spring-bone chains without colliding on duplicate names.
+            let mut ext_to_avatar_node: Vec<Option<usize>> = vec![None; ext_scene.nodes.len()];
+            for en in &ext_scene.nodes {
+                if en.is_root || en.is_mesh {
+                    continue;
+                }
+                if let Some(base_idx) = map_outfit_bone(&en.name) {
+                    ext_to_avatar_node[en.index] = Some(base_idx);
+                }
+            }
+            let mut progressed = true;
+            while progressed {
+                progressed = false;
+                for en in &ext_scene.nodes {
+                    if en.is_root || en.is_mesh || ext_to_avatar_node[en.index].is_some() {
+                        continue;
+                    }
+                    let Some(p) = en.parent else {
+                        continue;
+                    };
+                    if let Some(parent_avatar_idx) = ext_to_avatar_node.get(p).copied().flatten() {
+                        let new_idx = summary.nodes.len() + extra_bones.len();
+                        extra_bones.push(ExtraBoneInput {
+                            name: en.name.clone(),
+                            parent_node_index: parent_avatar_idx,
+                            node_to_world: world_mat * en.node_to_world,
+                        });
+                        ext_to_avatar_node[en.index] = Some(new_idx);
+                        progressed = true;
+                    }
+                }
+            }
+
+            // Register Unity `fileID -> avatar_node_idx` for external FBX bones so `VRCPhysBone`
+            // components in nested prefabs resolve `rootTransform` / `m_GameObject` accurately.
+            let mut ext_name_counts: HashMap<&str, usize> = HashMap::new();
+            for en in &ext_scene.nodes {
+                if !en.is_root && !en.is_mesh {
+                    *ext_name_counts.entry(en.name.as_str()).or_insert(0) += 1;
+                }
+            }
+            let mut ext_unique_name_to_avatar: HashMap<&str, usize> = HashMap::new();
+            for en in &ext_scene.nodes {
+                let Some(avatar_idx) = ext_to_avatar_node[en.index] else {
+                    continue;
+                };
+                let segs: Vec<&str> = en.node_path.iter().map(|s| s.as_str()).collect();
+                for comp in ["GameObject", "Transform"] {
+                    if !segs.is_empty() {
+                        ext_fbx_fid_to_node_idx
+                            .entry((ext_fbx_guid.clone(), hierarchy_file_id(comp, &segs)))
+                            .or_insert(avatar_idx);
+                        if segs.len() > 1 {
+                            ext_fbx_fid_to_node_idx
+                                .entry((ext_fbx_guid.clone(), hierarchy_file_id(comp, &segs[1..])))
+                                .or_insert(avatar_idx);
+                        }
+                    }
+                    if ext_name_counts.get(en.name.as_str()) == Some(&1) {
+                        ext_fbx_fid_to_node_idx
+                            .entry((
+                                ext_fbx_guid.clone(),
+                                hierarchy_file_id(comp, &[en.name.as_str()]),
+                            ))
+                            .or_insert(avatar_idx);
+                        ext_unique_name_to_avatar.insert(en.name.as_str(), avatar_idx);
+                    }
+                }
+            }
+            for (&fid, name) in &ext_meta.recycle_id_to_name {
+                if let Some(&avatar_idx) = ext_unique_name_to_avatar.get(name.as_str()) {
+                    ext_fbx_fid_to_node_idx
+                        .entry((ext_fbx_guid.clone(), fid))
+                        .or_insert(avatar_idx);
+                }
+            }
+
+            for chosen in meshes {
+                if ma_plan.excluded_node_names.contains(&chosen.node_name) {
+                    continue;
+                }
+                let is_active = root_active
+                    && ext_node_active.get(&chosen.node_name).copied().unwrap_or(true)
+                    && !inactive_nodes.contains(&chosen.node_name);
+                if !is_active && !keep_inactive_nodes.contains(&chosen.node_name) {
+                    continue;
+                }
+
+                let node_mats = ext_node_mats.get(&chosen.node_name);
+                let first_override_mat = node_mats.and_then(|m| m.values().next().copied());
+                let parts: Vec<(u32, u32, Option<usize>)> = chosen
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(si, &(begin, count, _))| {
+                        let mat_idx = node_mats
+                            .and_then(|m| m.get(&si).copied())
+                            .or_else(|| {
+                                chosen
+                                    .part_material_names
+                                    .get(si)
+                                    .and_then(|mn| ext_meta.external_materials.get(mn))
+                                    .and_then(|g| ensure_mat(g))
+                            })
+                            .or(first_override_mat);
+                        (begin, count, mat_idx)
+                    })
+                    .collect();
+
+                let mut skin_bones: Vec<usize> = Vec::with_capacity(chosen.skin_bone_names.len());
+                let mut skin_bind_poses: Vec<Mat4> = Vec::with_capacity(chosen.skin_bind_poses.len());
+                for (ci, bn) in chosen.skin_bone_names.iter().enumerate() {
+                    let orig_bp = chosen.skin_bind_poses.get(ci).copied().unwrap_or(Mat4::IDENTITY);
+                    if let Some(avatar_idx) = chosen
+                        .skin_bone_node_indices
+                        .get(ci)
+                        .copied()
+                        .flatten()
+                        .and_then(|eni| ext_to_avatar_node.get(eni).copied().flatten())
+                    {
+                        skin_bones.push(avatar_idx);
+                        skin_bind_poses.push(orig_bp);
+                    } else if let Some(idx) = map_outfit_bone(bn) {
+                        skin_bones.push(idx);
+                        skin_bind_poses.push(orig_bp);
+                    } else if let Some((idx, anc_inv_w)) = chosen
+                        .skin_bone_ancestors
+                        .get(ci)
+                        .and_then(|ancs| {
+                            ancs.iter()
+                                .find_map(|(an, inv_w)| map_outfit_bone(an).map(|i| (i, *inv_w)))
+                        })
+                    {
+                        skin_bones.push(idx);
+                        skin_bind_poses.push(anc_inv_w);
+                    } else {
+                        skin_bones.push(host_bone_idx);
+                        skin_bind_poses.push(orig_bp);
+                    }
+                }
+
+                out.push(ExtraMeshInput {
+                    node_index: host_bone_idx,
+                    node_name: chosen.node_name.clone(),
+                    default_visible: is_active,
+                    geometry_to_world: world_mat,
+                    positions: chosen.positions.clone(),
+                    normals: chosen.normals.clone(),
+                    uvs: chosen.uvs.clone(),
+                    indices: chosen.indices.clone(),
+                    parts,
+                    skin_bones,
+                    skin_bind_poses,
+                    bone_indices: chosen.bone_indices.clone(),
+                    bone_weights: chosen.bone_weights.clone(),
+                    blendshapes: chosen.blendshapes.clone(),
+                });
+            }
+        }
+    }
+
+    (out, extra_bones, ext_fbx_fid_to_node_idx)
 }
 
 fn resolve_renderer_material_slots<F>(renderer_doc: &UnityDocument, ensure_mat: &mut F) -> Vec<Option<usize>>
@@ -3695,6 +4226,7 @@ fn load_unitypackage_from_yaml_meshes(
         model_name_override: Some(display_name.to_string()),
         extensions_override,
         extra_meshes: Vec::new(),
+        extra_bones: Vec::new(),
     };
 
     let mut model = build_model_from_prefab_scene(prefab_nodes, meshes, &opts, display_name)?;
@@ -4121,5 +4653,140 @@ Material:
         let mat_co = normalize_unity_material(&raw_co, "Assets/TopHairOff.asset", &extracted, &cache);
         assert_eq!(mat_co.alpha_mode, 2, "MToon _BlendMode=1 must stay MASK");
         assert!(mat_co.base_color[3].abs() < 1e-5, "MToon Cutout must preserve _Color.a=0 for hide swaps");
+    }
+
+    #[test]
+    fn nested_child_prefab_is_not_treated_as_variant_parent_and_base_prefab_beats_limit() {
+        let mut index = PackageIndex::default();
+        index.guid_to_path.insert("fbx1".into(), "Assets/Avatar/kaguya.fbx".into());
+        index.guid_to_meta.insert("fbx1".into(), "humanDescription:\n  human:\n  - humanName: Hips\n".into());
+        index.guid_to_path.insert("cloth".into(), "Assets/Avatar/cloth/kaguya_cloth.prefab".into());
+        index.guid_to_text.insert("cloth".into(), "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: cloth\n".into());
+
+        let main_prefab = r#"%YAML 1.1
+--- !u!1001 &10
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 999}
+  m_SourcePrefab: {fileID: 100100000, guid: cloth, type: 3}
+--- !u!1001 &20
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+  m_SourcePrefab: {fileID: 100100000, guid: fbx1, type: 3}
+--- !u!114 &30
+MonoBehaviour:
+  ViewPosition: {x: 0, y: 1, z: 0}
+  VisemeBlendShapes: []
+"#;
+        index.guid_to_path.insert("p_main".into(), "Assets/Avatar/kaguya.prefab".into());
+        index.guid_to_text.insert("p_main".into(), main_prefab.into());
+        index.guid_to_path.insert("p_limit".into(), "Assets/Avatar/kaguya limit.prefab".into());
+        index.guid_to_text.insert("p_limit".into(), main_prefab.into());
+
+        let chain = collect_prefab_variant_chain(&index, "p_main");
+        assert_eq!(chain, vec!["p_main".to_string()], "child prefab with non-zero m_TransformParent must not enter variant chain");
+
+        let candidates = discover_candidate_prefabs(&index);
+        assert_eq!(candidates.first().map(|c| c.name.as_str()), Some("kaguya"));
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_local_kaguya_unitypackage() {
+        let pkg = Path::new(r"C:\Users\LittleFoxTail\Zomboid\PZ_MMD\MMD_Model\kaguya\kaguya.unitypackage");
+        if !pkg.exists() {
+            return;
+        }
+        let prefabs = list_unitypackage_prefabs(pkg).expect("list prefabs");
+        println!("Top 5 prefabs:");
+        for p in prefabs.iter().take(5) {
+            println!("  score={} name={} path={}", p.score, p.name, p.path);
+        }
+        let mut model = load_unitypackage(pkg, None).expect("load kaguya");
+        let meta_val: serde_json::Value = serde_json::from_str(&model.vrm_metadata).unwrap_or_default();
+        println!("VRM runtime meta: {}", meta_val.get("runtime").unwrap_or(&serde_json::Value::Null));
+        let dump_tail_tips = |tag: &str, m: &MmdModel| {
+            println!("--- {} ---", tag);
+            for i in 0..m.bone_manager.bone_count() {
+                if let Some(b) = m.bone_manager.get_bone(i) {
+                    if matches!(b.name.as_str(), "tail.007" | "tail.016" | "tail.025" | "tail.034" | "tail.043" | "tail.052" | "tail.061" | "tail.070" | "tail.079" | "ear_L" | "ear_R") {
+                        let p = b.position();
+                        println!("  bone {:12} world=({:+.3}, {:+.3}, {:+.3})", b.name, p.x, p.y, p.z);
+                    }
+                }
+            }
+        };
+        dump_tail_tips("default (Vertical=-1)", &model);
+        model.set_vrc_parameters(&[("kaguya tail Vertical".to_string(), 0.0)]);
+        model.begin_animation();
+        model.update_node_animation(false);
+        model.update_node_animation(true);
+        dump_tail_tips("Vertical=0 (de.anim)", &model);
+        model.set_vrc_parameters(&[("kaguya tail Vertical".to_string(), 1.0)]);
+        model.begin_animation();
+        model.update_node_animation(false);
+        model.update_node_animation(true);
+        dump_tail_tips("Vertical=+1 (up.anim)", &model);
+        model.set_vrc_parameters(&[("kaguya tail Vertical".to_string(), 0.0), ("kaguya tail Count".to_string(), 0.0)]);
+        model.begin_animation();
+        model.update_node_animation(false);
+        model.update_node_animation(true);
+        dump_tail_tips("Count=0", &model);
+
+        for bs in [0.0f32, 0.5, 1.0] {
+            model.set_vrc_parameters(&[("BreastSize".to_string(), bs)]);
+            model.update_morph_animation();
+            let active_bs: Vec<String> = (0..model.morph_manager.morph_count())
+                .filter_map(|mi| {
+                    let w = model.morph_manager.get_morph_weight(mi);
+                    let m = model.morph_manager.get_morph(mi)?;
+                    if m.name.to_ascii_lowercase().contains("breast") && w > 1e-3 {
+                        Some(format!("{}={:.2}", m.name, w))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            println!("BreastSize={:.1} -> active morphs ({}): {:?}", bs, active_bs.len(), active_bs);
+        }
+        println!("Loaded submeshes ({}):", model.submeshes.len());
+        for (i, sm) in model.submeshes.iter().enumerate() {
+            let mat = model.materials.get(sm.material_id as usize);
+            let mat_name = mat.map(|m| m.name.as_str()).unwrap_or("<none>");
+            println!("  [{}] node={:?} mat={:?} def_vis={} tris={}", i, sm.node_name, mat_name, sm.default_visible, sm.index_count / 3);
+        }
+        let ear_path = Path::new(r"C:\Users\LittleFoxTail\AppData\Local\Temp\pz_mmd_upkg_cache\89ef10e65c1bdbc5\8c48364de727fbb4aad3b2c7d92935ba.fbx");
+        if ear_path.exists() {
+            if let Ok(ms) = extract_prop_fbx_meshes(ear_path) {
+                for m in &ms {
+                    println!("EAR MESH node={:?} path={:?} bones={:?} ancs={:?}", m.node_name, m.node_path, m.skin_bone_names, m.skin_bone_ancestors.iter().map(|a| a.iter().map(|x| x.0.as_str()).collect::<Vec<_>>()).collect::<Vec<_>>());
+                }
+            }
+        }
+        let tail_path = Path::new(r"C:\Users\LittleFoxTail\AppData\Local\Temp\pz_mmd_upkg_cache\89ef10e65c1bdbc5\ddb4e052abc11b447a69ee5354b231e8.fbx");
+        if tail_path.exists() {
+            if let Ok(ms) = extract_prop_fbx_meshes(tail_path) {
+                for m in &ms {
+                    println!("TAIL MESH node={:?} path={:?} bones_cnt={} sample_bones={:?}", m.node_name, m.node_path, m.skin_bone_names.len(), &m.skin_bone_names[..m.skin_bone_names.len().min(10)]);
+                }
+            }
+        }
+        let menu_val: serde_json::Value = serde_json::from_str(&model.vrc_menu_json).unwrap_or_default();
+        let controls = menu_val.get("controls").and_then(|v| v.as_array());
+        println!("VRC menu controls ({}):", controls.map(|c| c.len()).unwrap_or(0));
+        if let Some(arr) = controls {
+            for c in arr {
+                println!(
+                    "  [{}] {} ({}) param={} submeshes={:?} morphs={}",
+                    c.get("category").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("param").and_then(|v| v.as_str()).unwrap_or(""),
+                    c.get("submeshes"),
+                    c.get("morphs").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                );
+            }
+        }
     }
 }

@@ -201,6 +201,7 @@ pub struct MmdModel {
     pub vrm_metadata: String,
     pub toon_materials_json: String,
     pub vrc_menu_json: String,
+    pub vrc_fx_pose: Option<super::vrc_avatar_extras::VrcFxPoseRuntime>,
     pub(crate) vrm_material_render_states: Vec<i32>,
     pub(crate) vrm_expression_morphs: HashSet<usize>,
     pub vertices: Arc<Vec<RuntimeVertex>>,
@@ -451,6 +452,7 @@ impl MmdModel {
             vrm_metadata: String::new(),
             toon_materials_json: String::new(),
             vrc_menu_json: String::new(),
+            vrc_fx_pose: None,
             vrm_material_render_states: Vec::new(),
             vrm_expression_morphs: HashSet::new(),
             model_transform: Mat4::IDENTITY,
@@ -530,6 +532,7 @@ impl MmdModel {
         pose.vrm_metadata = self.vrm_metadata.clone();
         pose.toon_materials_json = self.toon_materials_json.clone();
         pose.vrc_menu_json = self.vrc_menu_json.clone();
+        pose.vrc_fx_pose = self.vrc_fx_pose.clone();
         pose.vrm_material_render_states = self.vrm_material_render_states.clone();
         pose.vrm_expression_morphs = self.vrm_expression_morphs.clone();
         pose.window_geometry_source = self.window_geometry_source.clone();
@@ -1443,8 +1446,19 @@ impl MmdModel {
             self.morph_manager.root_vertical_offset(root, Some(weights)))
     }
 
+    fn apply_vrc_fx_morph_weights(&mut self) {
+        let Some(ref mut fx) = self.vrc_fx_pose else {
+            return;
+        };
+        let overrides = fx.morph_overrides();
+        for &(morph_idx, weight) in overrides {
+            self.morph_manager.set_morph_weight(morph_idx, weight);
+        }
+    }
+
     /// 更新 Morph 动画
     pub fn update_morph_animation(&mut self) {
+        self.apply_vrc_fx_morph_weights();
         // 先将 update_positions 重置为原始顶点位置（因为 apply_morphs 是累加操作）
         for (i, vertex) in self.vertices.iter().enumerate() {
             if i < self.update_positions.len() {
@@ -1472,8 +1486,35 @@ impl MmdModel {
         }
     }
 
+    /// 更新 VRChat FX / Modular Avatar 运行时参数（供滑条、2D Puppet、姿态开关实时驱动骨骼 BlendTree）
+    pub fn set_vrc_parameters(&mut self, updates: &[(String, f32)]) {
+        if let Some(ref mut fx) = self.vrc_fx_pose {
+            fx.set_parameters(updates);
+        }
+    }
+
+    fn apply_vrc_fx_bone_poses(&mut self) {
+        let Some(ref mut fx) = self.vrc_fx_pose else {
+            return;
+        };
+        let overrides = fx.overrides();
+        for &(bone_idx, rot_opt, scale_opt) in overrides {
+            if let Some(bone) = self.bone_manager.get_bone_mut(bone_idx) {
+                if let Some(rot) = rot_opt {
+                    bone.animation_rotate = bone.animation_rotate * rot;
+                }
+                if let Some(scale) = scale_opt {
+                    bone.animation_scale *= scale;
+                }
+            }
+        }
+    }
+
     /// 更新骨骼动画（物理前/后）
     pub fn update_node_animation(&mut self, after_physics: bool) {
+        if !after_physics {
+            self.apply_vrc_fx_bone_poses();
+        }
         self.bone_manager.update_transforms(after_physics);
     }
 

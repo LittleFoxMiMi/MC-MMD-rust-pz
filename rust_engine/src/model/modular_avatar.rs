@@ -807,6 +807,20 @@ pub(crate) fn expand_nested_prefabs(
             let mut remapped_docs = Vec::with_capacity(child_docs.len());
             for mut cdoc in child_docs {
                 if cdoc.stripped {
+                    // Preserve stripped stubs pointing to external assets (e.g. external `.fbx`
+                    // bones inside nested ear/tail/outfit prefabs) with their local `file_id`
+                    // remapped so `VRCPhysBone` `rootTransform` / `m_GameObject` resolve cleanly.
+                    let has_ext_cso = cdoc
+                        .body
+                        .get("m_CorrespondingSourceObject")
+                        .and_then(YamlValue::as_unity_ref)
+                        .and_then(|r| r.guid)
+                        .is_some();
+                    if !has_ext_cso {
+                        continue;
+                    }
+                    cdoc.file_id = remap_fid(cdoc.file_id);
+                    remapped_docs.push(cdoc);
                     continue;
                 }
                 let orig_fid = cdoc.file_id;
@@ -2014,18 +2028,26 @@ pub(crate) fn analyze_modular_avatar(
         if !ma.enabled || plan.excluded_go_fids.contains(&ma.go_fid) {
             continue;
         }
-        if let Some(tgt_go) = resolve_obj_ref(&ma.merge_target) {
-            let source_root_name = go_names.get(&ma.go_fid).cloned().unwrap_or_default();
-            let target_root_name = go_names.get(&tgt_go).cloned().unwrap_or_default();
-            plan.merge_armatures.push(ResolvedMaMergeArmature {
-                source_go_fid: ma.go_fid,
-                source_root_name,
-                target_go_fid: tgt_go,
-                target_root_name,
-                prefix: ma.prefix,
-                suffix: ma.suffix,
-            });
-        }
+        let source_root_name = go_names.get(&ma.go_fid).cloned().unwrap_or_default();
+        let (target_go_fid, target_root_name) = if let Some(tgt_go) = resolve_obj_ref(&ma.merge_target)
+        {
+            (tgt_go, go_names.get(&tgt_go).cloned().unwrap_or_default())
+        } else if !ma.merge_target.reference_path.is_empty()
+            || !ma.prefix.is_empty()
+            || !ma.suffix.is_empty()
+        {
+            (0, ma.merge_target.reference_path.clone())
+        } else {
+            continue;
+        };
+        plan.merge_armatures.push(ResolvedMaMergeArmature {
+            source_go_fid: ma.go_fid,
+            source_root_name,
+            target_go_fid,
+            target_root_name,
+            prefix: ma.prefix,
+            suffix: ma.suffix,
+        });
     }
 
     for sa in scale_adjusters {

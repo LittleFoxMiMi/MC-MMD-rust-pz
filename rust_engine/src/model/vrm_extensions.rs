@@ -266,6 +266,10 @@ pub struct SpringBoneJoint {
     pub gravity_power: f32,
     pub gravity_dir: [f32; 3],
     pub drag_force: f32,
+    /// Optional cone angle limit from rest direction in radians (`None` = unconstrained).
+    pub max_angle_rad: Option<f32>,
+    /// Motion cancellation factor (`0.0..=1.0`, VRChat `VRCPhysBone.immobile`).
+    pub immobile: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -812,6 +816,8 @@ fn parse_spring_bones_0x(vrm: &Value, json_root: &gltf_json::Root) -> SpringBone
                         gravity_power,
                         gravity_dir,
                         drag_force,
+                        max_angle_rad: None,
+                        immobile: 0.0,
                     })
                     .collect::<Vec<_>>();
                 data.springs.push(SpringBoneSpring {
@@ -920,6 +926,8 @@ fn parse_spring_bones_1_0(others: &Map<String, Value>) -> SpringBoneData {
                                     .and_then(Value::as_f64)
                                     .unwrap_or(0.5)
                                     as f32,
+                                max_angle_rad: None,
+                                immobile: 0.0,
                             })
                         })
                         .collect::<Vec<_>>()
