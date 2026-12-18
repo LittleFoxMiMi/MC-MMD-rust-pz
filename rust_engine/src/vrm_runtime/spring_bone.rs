@@ -145,7 +145,16 @@ impl SpringBoneRuntime {
         }
         self.placement = Some(placement);
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn process(&mut self, bones: &mut BoneManager, delta_time: f32) {
+        self.process_with_suppressed(bones, delta_time, &[]);
+    }
+    pub fn process_with_suppressed(
+        &mut self,
+        bones: &mut BoneManager,
+        delta_time: f32,
+        suppressed_bones: &[usize],
+    ) {
         if self.pending_reset {
             let placement=self.placement; let terminal_tail=self.terminal_tail;
             let mut rebuilt=Self::new(self.source.clone(),bones);
@@ -159,9 +168,9 @@ impl SpringBoneRuntime {
         if !delta_time.is_finite() || delta_time<=0. { return; }
         let total=delta_time.min(0.1);
         let steps=(total*60.).ceil().max(1.) as usize;
-        for _ in 0..steps { self.step(bones,total/steps as f32); }
+        for _ in 0..steps { self.step(bones,total/steps as f32, suppressed_bones); }
     }
-    fn step(&mut self, bones: &mut BoneManager, delta_time: f32) {
+    fn step(&mut self, bones: &mut BoneManager, delta_time: f32, suppressed_bones: &[usize]) {
         if self.chains.is_empty() || delta_time <= 0.0 {
             return;
         }
@@ -221,6 +230,20 @@ impl SpringBoneRuntime {
                 }
                 let target_local_rot = joint.target_local_rotation;
                 let effective_rest_length = (joint.rest_length * scale_factor).max(1e-5);
+
+                // When an active VRChat Action clip explicitly drives this bone via transform curves
+                // (e.g. AFK tail-hugging pose), preserve the exact animated 3D rotation (including twist)
+                // without collider repulsion, while keeping SpringBone state synced for smooth exit.
+                if !suppressed_bones.is_empty() && suppressed_bones.contains(&joint.bone_index) {
+                    let rest_dir =
+                        (parent_rotation * target_local_rot * joint.bone_axis).normalize_or_zero();
+                    let animated_tail = bone_position + rest_dir * effective_rest_length;
+                    joint.prev_bone_pos = bone_position;
+                    joint.last_written_local_rotation = None;
+                    joint.state =
+                        TailState::new(joint.state.space, animated_tail, animated_tail, bones);
+                    continue;
+                }
 
                 // VRChat PhysBones `immobile`: cancel `immobile` fraction of world/parent translation
                 // before Verlet integration so brisk walking doesn't whip immobile accessories.

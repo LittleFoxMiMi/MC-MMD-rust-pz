@@ -81,6 +81,18 @@ pub(crate) struct BlendShapeCurve {
     pub curve: FloatCurve,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BoneEulerCurve {
+    pub path: String,
+    pub xyz_deg: [FloatCurve; 3],
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BoneRotationCurve {
+    pub path: String,
+    pub xyzw: [FloatCurve; 4],
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HumanoidAnimClip {
     pub stop_time: f32,
@@ -93,6 +105,10 @@ pub(crate) struct HumanoidAnimClip {
     pub muscles: Vec<(usize, FloatCurve)>,
     /// `blendShape.*` float curves (values in Unity 0..100 scale)
     pub blendshapes: Vec<BlendShapeCurve>,
+    /// Non-Humanoid bone local Euler rotation curves (`m_EulerCurves`, degrees)
+    pub euler_curves: Vec<BoneEulerCurve>,
+    /// Non-Humanoid bone local quaternion rotation curves (`m_RotationCurves`)
+    pub rotation_curves: Vec<BoneRotationCurve>,
 }
 
 impl HumanoidAnimClip {
@@ -106,172 +122,312 @@ impl HumanoidAnimClip {
 }
 
 // ============================================================================
-// 2. Unity Humanoid Muscle Table (95 standard Mecanim muscles)
+// 2. Unity Humanoid Muscle Table (54 Humanoid Bones & 95 Standard Muscles)
 // ============================================================================
 
-/// Axis in Unity Humanoid T-Pose bone-local frame (LH: +X right, +Y up, +Z forward).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MuscleAxis {
-    /// Pitch / Flexion-Extension around local +X (or limb-specific bend axis)
-    X,
-    /// Yaw / Twist around local +Y (or limb-specific twist axis)
-    Y,
-    /// Roll / Side-to-side around local +Z (or limb-specific spread axis)
-    Z,
+/// Exact Unity Humanoid bone rig parameters expressed in canonical RH character T-Pose space
+/// (`+X = Left`, `+Y = Up`, `+Z = Forward`).
+///
+/// For any muscle triplet `(mx, my, mz)` in radians (using asymmetric `min_deg`/`max_deg`):
+///   `q_char_delta = pre_char * swing_twist(mx * s[0], -my * s[1], -mz * s[2]) * inv_post_char`
+///
+/// Derived from Unity HumanTrait `preQ`, `postQ_inverse`, `Signs`, `MuscleDefaultMin/Max`
+/// conjugated by canonical RH T-Pose bone frames so all 54 bones evaluate with 0 deg error
+/// relative to Unity Mecanim Humanoid without Euler-order / gimbal artifacts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HumanBoneRig {
+    #[allow(dead_code)]
+    pub human_bone: &'static str,
+    pub pre_char: [f32; 4],
+    pub inv_post_char: [f32; 4],
+    pub signs: [f32; 3],
+}
+
+impl HumanBoneRig {
+    #[inline]
+    pub fn pre_char_quat(&self) -> Quat {
+        Quat::from_xyzw(
+            self.pre_char[0],
+            self.pre_char[1],
+            self.pre_char[2],
+            self.pre_char[3],
+        )
+    }
+
+    #[inline]
+    pub fn inv_post_char_quat(&self) -> Quat {
+        Quat::from_xyzw(
+            self.inv_post_char[0],
+            self.inv_post_char[1],
+            self.inv_post_char[2],
+            self.inv_post_char[3],
+        )
+    }
+}
+
+/// Unity Mecanim exact swing-twist quaternion composition:
+/// twist (`x`) around local `+X` applied first, followed by simultaneous swing (`y, z`) in the YZ plane.
+#[inline]
+pub(crate) fn swing_twist(x: f32, y: f32, z: f32) -> Quat {
+    let yz = (y * y + z * z).sqrt();
+    let sinc = if yz.abs() < 1e-8 {
+        0.5
+    } else {
+        (0.5 * yz).sin() / yz
+    };
+    let swing_w = (0.5 * yz).cos();
+    let twist_w = (0.5 * x).cos();
+    let twist_x = (0.5 * x).sin();
+    Quat::from_xyzw(
+        swing_w * twist_x,
+        (z * twist_x + y * twist_w) * sinc,
+        (z * twist_w - y * twist_x) * sinc,
+        swing_w * twist_w,
+    )
+    .normalize()
+}
+
+/// Evaluate the exact T-Pose-relative local rotation in canonical RH character space
+/// (`+X = Left`, `+Y = Up`, `+Z = Forward`) for a Humanoid bone.
+#[inline]
+pub(crate) fn evaluate_human_bone_char_delta(rig_idx: usize, muscle_rads: [f32; 3]) -> Quat {
+    let rig = &HUMAN_BONE_RIG[rig_idx];
+    let st = swing_twist(
+        muscle_rads[0] * rig.signs[0],
+        -muscle_rads[1] * rig.signs[1],
+        -muscle_rads[2] * rig.signs[2],
+    );
+    (rig.pre_char_quat() * st * rig.inv_post_char_quat()).normalize()
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MuscleSpec {
     pub muscle_name: &'static str,
     pub human_bone: &'static str,
-    pub axis: MuscleAxis,
-    /// Angle in degrees at muscle == 0.0 (measured from T-Pose).
-    pub center_deg: f32,
-    /// Half-span in degrees (angle = center_deg + muscle * half_span_deg).
-    pub half_span_deg: f32,
-    /// Sign multiplier mapping angle to RH rotation around the canonical T-Pose axis.
-    pub sign: f32,
+    /// Index into `HUMAN_BONE_RIG`.
+    pub rig_idx: usize,
+    /// Unity DOF slot on the bone: `0` = twist (X), `1` = swing Y, `2` = swing Z.
+    pub slot: u8,
+    /// Unity `MuscleDefaultMin` in degrees (negative, used when `muscle_val < 0`).
+    pub min_deg: f32,
+    /// Unity `MuscleDefaultMax` in degrees (positive, used when `muscle_val >= 0`).
+    pub max_deg: f32,
 }
 
 impl MuscleSpec {
     #[inline]
     pub fn angle_rad(&self, muscle_val: f32) -> f32 {
         let clamped = muscle_val.clamp(-2.5, 2.5);
-        (self.center_deg + clamped * self.half_span_deg).to_radians() * self.sign
+        let span_deg = if clamped >= 0.0 {
+            self.max_deg
+        } else {
+            -self.min_deg
+        };
+        (clamped * span_deg).to_radians()
     }
 }
 
-macro_rules! ms {
-    ($name:expr, $bone:expr, $axis:ident, $center:expr, $span:expr, $sign:expr) => {
-        MuscleSpec {
-            muscle_name: $name,
+macro_rules! rig {
+    ($bone:expr, $pre:expr, $inv_post:expr, $signs:expr) => {
+        HumanBoneRig {
             human_bone: $bone,
-            axis: MuscleAxis::$axis,
-            center_deg: $center,
-            half_span_deg: $span,
-            sign: $sign,
+            pre_char: $pre,
+            inv_post_char: $inv_post,
+            signs: $signs,
         }
     };
 }
 
+macro_rules! ms {
+    ($name:expr, $bone:expr, $rig_idx:expr, $slot:expr, $min:expr, $max:expr) => {
+        MuscleSpec {
+            muscle_name: $name,
+            human_bone: $bone,
+            rig_idx: $rig_idx,
+            slot: $slot,
+            min_deg: $min,
+            max_deg: $max,
+        }
+    };
+}
+
+pub(crate) static HUMAN_BONE_RIG: &[HumanBoneRig] = &[
+    rig!("LeftUpperLeg", [-0.6264371, -0.3485484, 0.5914372, 0.3691783], [0.5095184, 0.4897685, -0.4810485, 0.5187584], [1.0, 1.0, 1.0]),
+    rig!("RightUpperLeg", [-0.5914372, -0.3691783, 0.6264371, 0.3485484], [0.4810485, 0.5187584, -0.5095184, 0.4897685], [-1.0, -1.0, 1.0]),
+    rig!("LeftLowerLeg", [-0.0442198, -0.6969067, 0.0431298, 0.7144966], [-0.4931210, -0.5061610, 0.4809709, -0.5189410], [1.0, -1.0, -1.0]),
+    rig!("RightLowerLeg", [-0.0431298, -0.7144966, 0.0442198, 0.6969067], [-0.4809709, -0.5189410, 0.4931210, -0.5061610], [-1.0, 1.0, -1.0]),
+    rig!("LeftFoot", [0.5000000, 0.5000000, -0.5000000, -0.5000000], [-0.5000000, -0.5000000, 0.5000000, -0.5000000], [1.0, 1.0, 1.0]),
+    rig!("RightFoot", [0.5000000, 0.5000000, -0.5000000, -0.5000000], [-0.5000000, -0.5000000, 0.5000000, -0.5000000], [-1.0, -1.0, 1.0]),
+    rig!("Spine", [0.4681496, -0.5299396, 0.4681496, -0.5299396], [-0.4681496, 0.5299396, -0.4681496, -0.5299396], [1.0, 1.0, 1.0]),
+    rig!("Chest", [0.5266109, -0.4718908, 0.5266109, -0.4718908], [-0.5266109, 0.4718908, -0.5266109, -0.4718908], [1.0, 1.0, 1.0]),
+    rig!("Neck", [0.4664182, -0.5315979, 0.4674782, -0.5303979], [-0.4664182, 0.5315979, -0.4674782, -0.5303979], [1.0, 1.0, 1.0]),
+    rig!("Head", [-0.5000000, 0.5000000, -0.5000000, 0.5000000], [0.5000000, -0.5000000, 0.5000000, 0.5000000], [1.0, 1.0, 1.0]),
+    rig!("LeftShoulder", [0.0304699, -0.0026100, -0.9958970, -0.0851697], [-0.0304699, 0.0026100, 0.9958970, -0.0851697], [1.0, 1.0, -1.0]),
+    rig!("RightShoulder", [-0.0026100, 0.0304699, 0.0851797, 0.9958962], [-0.0026100, 0.0304699, 0.0851797, -0.9958962], [-1.0, 1.0, 1.0]),
+    rig!("LeftUpperArm", [0.2479293, 0.0042000, -0.9022373, -0.3528190], [-0.0041900, 0.0001000, 0.9997207, -0.0232600], [1.0, 1.0, -1.0]),
+    rig!("RightUpperArm", [-0.0042000, -0.2479293, -0.3528190, -0.9022373], [0.0001000, -0.0041900, -0.0232600, 0.9997207], [-1.0, 1.0, 1.0]),
+    rig!("LeftLowerArm", [0.4758400, -0.5220100, -0.5230500, -0.4769700], [0.0283400, -0.7064765, -0.7065373, 0.0298801], [1.0, 1.0, -1.0]),
+    rig!("RightLowerArm", [-0.5220173, 0.4758376, 0.4769676, 0.5230473], [0.7064765, -0.0283400, -0.0298801, 0.7065373], [-1.0, 1.0, 1.0]),
+    rig!("LeftHand", [-0.0411700, 0.0000403, 0.9991516, 0.0010897], [-0.0411701, 0.0000400, 0.9991516, -0.0010900], [1.0, 1.0, -1.0]),
+    rig!("RightHand", [-0.0000403, 0.0411700, 0.0010897, 0.9991516], [0.0000400, -0.0411701, -0.0010900, 0.9991516], [-1.0, 1.0, 1.0]),
+    rig!("LeftToes", [-0.7071068, -0.0000000, 0.7071068, 0.0000000], [-0.7071068, 0.0000000, 0.7071068, 0.0000000], [1.0, 1.0, 1.0]),
+    rig!("RightToes", [-0.7071068, -0.0000000, 0.7071068, 0.0000000], [-0.7071068, 0.0000000, 0.7071068, 0.0000000], [-1.0, -1.0, 1.0]),
+    rig!("LeftEye", [0.7071068, 0.0000000, -0.7071068, 0.0000000], [-0.7071068, 0.0000000, 0.7071068, 0.0000000], [-1.0, 1.0, -1.0]),
+    rig!("RightEye", [0.7071068, 0.0000000, -0.7071068, 0.0000000], [-0.7071068, 0.0000000, 0.7071068, 0.0000000], [1.0, -1.0, -1.0]),
+    rig!("Jaw", [0.0000000, 0.7071068, 0.0000000, 0.7071068], [-0.0000000, -0.7071068, -0.0000000, 0.7071068], [1.0, 1.0, 1.0]),
+    rig!("Left Thumb Proximal", [0.2551591, -0.6282077, -0.5806979, -0.4505984], [-0.2852008, 0.6509293, 0.5665481, -0.4171030], [1.0, -1.0, 1.0]),
+    rig!("Left Thumb Intermediate", [0.1226640, -0.7075917, -0.6386245, -0.2764529], [-0.2495583, 0.6733893, 0.5775512, -0.3882038], [1.0, -1.0, 1.0]),
+    rig!("Left Thumb Distal", [0.1088182, -0.7151664, -0.6353885, -0.2701427], [-0.2373248, 0.6833603, 0.5755193, -0.3814095], [1.0, -1.0, 1.0]),
+    rig!("Left Index Proximal", [0.1503603, -0.0222700, -0.9456118, -0.2876006], [-0.0777302, 0.0001600, 0.9969723, -0.0020400], [-1.0, -1.0, -1.0]),
+    rig!("Left Index Intermediate", [0.0532099, -0.0185400, -0.9428080, -0.3285393], [-0.0563402, 0.0009300, 0.9982742, -0.0165401], [-1.0, -1.0, -1.0]),
+    rig!("Left Index Distal", [0.0532099, -0.0185400, -0.9428080, -0.3285393], [-0.0563402, 0.0009300, 0.9982742, -0.0165401], [-1.0, -1.0, -1.0]),
+    rig!("Left Middle Proximal", [0.0696300, -0.0093400, -0.9499404, -0.3044301], [-0.0329500, 0.0006000, 0.9992900, -0.0182600], [-1.0, -1.0, -1.0]),
+    rig!("Left Middle Intermediate", [0.0191301, -0.0074600, -0.9315625, -0.3630010], [-0.0205101, 0.0010800, 0.9983944, -0.0527902], [-1.0, -1.0, -1.0]),
+    rig!("Left Middle Distal", [0.0191301, -0.0074600, -0.9315625, -0.3630010], [-0.0205101, 0.0010800, 0.9983944, -0.0527902], [-1.0, -1.0, -1.0]),
+    rig!("Left Ring Proximal", [-0.0358899, -0.0010400, -0.9549369, -0.2946291], [-0.0025100, 0.0000200, 0.9999661, -0.0078400], [1.0, 1.0, -1.0]),
+    rig!("Left Ring Intermediate", [0.0060000, -0.0018600, -0.9550026, -0.2965308], [-0.0062800, -0.0001100, 0.9998240, 0.0176801], [1.0, 1.0, -1.0]),
+    rig!("Left Ring Distal", [0.0060000, -0.0018600, -0.9550026, -0.2965308], [-0.0062800, -0.0001100, 0.9998240, 0.0176801], [1.0, 1.0, -1.0]),
+    rig!("Left Little Proximal", [-0.0760698, -0.0004400, -0.9537978, -0.2906593], [-0.0003500, 0.0000000, 0.9999905, -0.0043500], [1.0, 1.0, -1.0]),
+    rig!("Left Little Intermediate", [-0.0249101, 0.0077000, -0.9550237, -0.2953811], [0.0260701, 0.0004900, 0.9994836, 0.0187801], [1.0, 1.0, -1.0]),
+    rig!("Left Little Distal", [-0.0249101, 0.0077000, -0.9550237, -0.2953811], [0.0260701, 0.0004900, 0.9994836, 0.0187801], [1.0, 1.0, -1.0]),
+    rig!("Right Thumb Proximal", [0.6282728, -0.2554011, -0.4505320, -0.5805726], [-0.6509908, 0.2854359, 0.4170333, -0.5664102], [-1.0, -1.0, -1.0]),
+    rig!("Right Thumb Intermediate", [-0.7076391, 0.1228779, 0.2763692, 0.6385672], [0.6733969, -0.2497773, -0.3881110, 0.5775100], [-1.0, -1.0, -1.0]),
+    rig!("Right Thumb Distal", [0.7151729, -0.1090489, -0.2700317, -0.6353889], [-0.6833246, 0.2375527, 0.3813004, -0.5755399], [-1.0, -1.0, -1.0]),
+    rig!("Right Index Proximal", [0.0222700, -0.1503599, -0.2876097, -0.9456091], [0.0001600, -0.0777302, -0.0020400, 0.9969723], [1.0, -1.0, 1.0]),
+    rig!("Right Index Intermediate", [0.0185400, -0.0531999, -0.3285395, -0.9428085], [0.0009300, -0.0563303, -0.0165401, 0.9982747], [1.0, -1.0, 1.0]),
+    rig!("Right Index Distal", [0.0185400, -0.0531999, -0.3285395, -0.9428085], [0.0009300, -0.0563303, -0.0165401, 0.9982747], [1.0, -1.0, 1.0]),
+    rig!("Right Middle Proximal", [0.0093400, -0.0696201, -0.3044303, -0.9499410], [0.0006000, -0.0329500, -0.0182600, 0.9992900], [1.0, -1.0, 1.0]),
+    rig!("Right Middle Intermediate", [0.0074600, -0.0191299, -0.3629889, -0.9315672], [0.0010800, -0.0204999, -0.0527797, 0.9983952], [1.0, -1.0, 1.0]),
+    rig!("Right Middle Distal", [0.0074600, -0.0191299, -0.3629889, -0.9315672], [0.0010800, -0.0204999, -0.0527797, 0.9983952], [1.0, -1.0, 1.0]),
+    rig!("Right Ring Proximal", [0.0010400, 0.0358899, -0.2946291, -0.9549369], [0.0000200, -0.0025100, -0.0078400, 0.9999661], [-1.0, 1.0, 1.0]),
+    rig!("Right Ring Intermediate", [0.0018600, -0.0059900, -0.2965400, -0.9549999], [-0.0001100, -0.0062700, 0.0176701, 0.9998242], [-1.0, 1.0, 1.0]),
+    rig!("Right Ring Distal", [0.0018600, -0.0059900, -0.2965400, -0.9549999], [-0.0001100, -0.0062700, 0.0176701, 0.9998242], [-1.0, 1.0, 1.0]),
+    rig!("Right Little Proximal", [0.0004400, 0.0760599, -0.2906596, -0.9537986], [-0.0000000, -0.0003600, -0.0043500, 0.9999905], [-1.0, 1.0, 1.0]),
+    rig!("Right Little Intermediate", [-0.0077000, 0.0248999, -0.2953693, -0.9550276], [0.0004900, 0.0260601, 0.0187901, 0.9994836], [-1.0, 1.0, 1.0]),
+    rig!("Right Little Distal", [-0.0077000, 0.0248999, -0.2953693, -0.9550276], [0.0004900, 0.0260601, 0.0187901, 0.9994836], [-1.0, 1.0, 1.0]),
+    rig!("UpperChest", [0.5656290, -0.4243393, 0.5656290, -0.4243393], [-0.5656290, 0.4243393, -0.5656290, -0.4243393], [1.0, 1.0, 1.0]),
+];
+
 pub(crate) static MUSCLE_TABLE: &[MuscleSpec] = &[
-    // Spine / Chest / UpperChest / Neck / Head (RH basis: X=basis_left, Y=basis_up, Z=basis_forward)
-    ms!("Spine Front-Back", "Spine", X, 0.0, 40.0, -1.0),
-    ms!("Spine Left-Right", "Spine", Z, 0.0, 40.0, 1.0),
-    ms!("Spine Twist Left-Right", "Spine", Y, 0.0, 40.0, -1.0),
-    ms!("Chest Front-Back", "Chest", X, 0.0, 40.0, -1.0),
-    ms!("Chest Left-Right", "Chest", Z, 0.0, 40.0, 1.0),
-    ms!("Chest Twist Left-Right", "Chest", Y, 0.0, 40.0, -1.0),
-    ms!("UpperChest Front-Back", "UpperChest", X, 0.0, 20.0, -1.0),
-    ms!("UpperChest Left-Right", "UpperChest", Z, 0.0, 20.0, 1.0),
-    ms!("UpperChest Twist Left-Right", "UpperChest", Y, 0.0, 20.0, -1.0),
-    ms!("Neck Nod Down-Up", "Neck", X, 0.0, 40.0, -1.0),
-    ms!("Neck Tilt Left-Right", "Neck", Z, 0.0, 40.0, 1.0),
-    ms!("Neck Turn Left-Right", "Neck", Y, 0.0, 40.0, -1.0),
-    ms!("Head Nod Down-Up", "Head", X, 0.0, 40.0, -1.0),
-    ms!("Head Tilt Left-Right", "Head", Z, 0.0, 40.0, 1.0),
-    ms!("Head Turn Left-Right", "Head", Y, 0.0, 40.0, -1.0),
-    // Eyes & Jaw
-    ms!("Left Eye Down-Up", "LeftEye", X, 0.0, 15.0, -1.0),
-    ms!("Left Eye In-Out", "LeftEye", Y, 0.0, 20.0, 1.0),
-    ms!("Right Eye Down-Up", "RightEye", X, 0.0, 15.0, -1.0),
-    ms!("Right Eye In-Out", "RightEye", Y, 0.0, 20.0, -1.0),
-    ms!("Jaw Close", "Jaw", X, 0.0, 15.0, -1.0),
-    ms!("Jaw Left-Right", "Jaw", Y, 0.0, 10.0, -1.0),
-    // Left Leg
-    ms!("Left Upper Leg Front-Back", "LeftUpperLeg", X, -40.0, 70.0, 1.0),
-    ms!("Left Upper Leg In-Out", "LeftUpperLeg", Z, 0.0, 60.0, 1.0),
-    ms!("Left Upper Leg Twist In-Out", "LeftUpperLeg", Y, 0.0, 60.0, 1.0),
-    ms!("Left Lower Leg Stretch", "LeftLowerLeg", X, -80.0, 80.0, -1.0),
-    ms!("Left Lower Leg Twist In-Out", "LeftLowerLeg", Y, 0.0, 90.0, 1.0),
-    ms!("Left Foot Up-Down", "LeftFoot", X, 0.0, 50.0, 1.0),
-    ms!("Left Foot Twist In-Out", "LeftFoot", Z, 0.0, 30.0, 1.0),
-    ms!("Left Toes Up-Down", "LeftToes", X, 0.0, 50.0, 1.0),
-    // Right Leg
-    ms!("Right Upper Leg Front-Back", "RightUpperLeg", X, -40.0, 70.0, 1.0),
-    ms!("Right Upper Leg In-Out", "RightUpperLeg", Z, 0.0, 60.0, -1.0),
-    ms!("Right Upper Leg Twist In-Out", "RightUpperLeg", Y, 0.0, 60.0, -1.0),
-    ms!("Right Lower Leg Stretch", "RightLowerLeg", X, -80.0, 80.0, -1.0),
-    ms!("Right Lower Leg Twist In-Out", "RightLowerLeg", Y, 0.0, 90.0, -1.0),
-    ms!("Right Foot Up-Down", "RightFoot", X, 0.0, 50.0, 1.0),
-    ms!("Right Foot Twist In-Out", "RightFoot", Z, 0.0, 30.0, -1.0),
-    ms!("Right Toes Up-Down", "RightToes", X, 0.0, 50.0, 1.0),
-    // Left Arm
-    ms!("Left Shoulder Down-Up", "LeftShoulder", Z, 10.0, 25.0, 1.0),
-    ms!("Left Shoulder Front-Back", "LeftShoulder", Y, 0.0, 15.0, 1.0),
-    ms!("Left Arm Down-Up", "LeftUpperArm", Z, -20.0, 80.0, 1.0),
-    ms!("Left Arm Front-Back", "LeftUpperArm", Y, 0.0, 100.0, 1.0),
-    ms!("Left Arm Twist In-Out", "LeftUpperArm", X, 0.0, 90.0, -1.0),
-    ms!("Left Forearm Stretch", "LeftLowerArm", Y, -80.0, 80.0, 1.0),
-    ms!("Left Forearm Twist In-Out", "LeftLowerArm", X, 0.0, 90.0, -1.0),
-    ms!("Left Hand Down-Up", "LeftHand", Z, 0.0, 80.0, 1.0),
-    ms!("Left Hand In-Out", "LeftHand", Y, 0.0, 40.0, 1.0),
-    // Right Arm
-    ms!("Right Shoulder Down-Up", "RightShoulder", Z, 10.0, 25.0, -1.0),
-    ms!("Right Shoulder Front-Back", "RightShoulder", Y, 0.0, 15.0, -1.0),
-    ms!("Right Arm Down-Up", "RightUpperArm", Z, -20.0, 80.0, -1.0),
-    ms!("Right Arm Front-Back", "RightUpperArm", Y, 0.0, 100.0, -1.0),
-    ms!("Right Arm Twist In-Out", "RightUpperArm", X, 0.0, 90.0, -1.0),
-    ms!("Right Forearm Stretch", "RightLowerArm", Y, -80.0, 80.0, -1.0),
-    ms!("Right Forearm Twist In-Out", "RightLowerArm", X, 0.0, 90.0, -1.0),
-    ms!("Right Hand Down-Up", "RightHand", Z, 0.0, 80.0, -1.0),
-    ms!("Right Hand In-Out", "RightHand", Y, 0.0, 40.0, -1.0),
-    // Left Hand Fingers
-    ms!("LeftHand.Thumb.1 Stretched", "Left Thumb Proximal", Z, -20.0, 40.0, 1.0),
-    ms!("LeftHand.Thumb.Spread", "Left Thumb Proximal", Y, 0.0, 25.0, 1.0),
-    ms!("LeftHand.Thumb.2 Stretched", "Left Thumb Intermediate", Z, -35.0, 35.0, 1.0),
-    ms!("LeftHand.Thumb.3 Stretched", "Left Thumb Distal", Z, -35.0, 35.0, 1.0),
-    ms!("LeftHand.Index.1 Stretched", "Left Index Proximal", Z, -40.0, 60.0, 1.0),
-    ms!("LeftHand.Index.Spread", "Left Index Proximal", Y, 0.0, 20.0, 1.0),
-    ms!("LeftHand.Index.2 Stretched", "Left Index Intermediate", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Index.3 Stretched", "Left Index Distal", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Middle.1 Stretched", "Left Middle Proximal", Z, -40.0, 60.0, 1.0),
-    ms!("LeftHand.Middle.Spread", "Left Middle Proximal", Y, 0.0, 15.0, 1.0),
-    ms!("LeftHand.Middle.2 Stretched", "Left Middle Intermediate", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Middle.3 Stretched", "Left Middle Distal", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Ring.1 Stretched", "Left Ring Proximal", Z, -40.0, 60.0, 1.0),
-    ms!("LeftHand.Ring.Spread", "Left Ring Proximal", Y, 0.0, 15.0, 1.0),
-    ms!("LeftHand.Ring.2 Stretched", "Left Ring Intermediate", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Ring.3 Stretched", "Left Ring Distal", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Little.1 Stretched", "Left Little Proximal", Z, -40.0, 60.0, 1.0),
-    ms!("LeftHand.Little.Spread", "Left Little Proximal", Y, 0.0, 20.0, 1.0),
-    ms!("LeftHand.Little.2 Stretched", "Left Little Intermediate", Z, -45.0, 45.0, 1.0),
-    ms!("LeftHand.Little.3 Stretched", "Left Little Distal", Z, -45.0, 45.0, 1.0),
-    // Right Hand Fingers
-    ms!("RightHand.Thumb.1 Stretched", "Right Thumb Proximal", Z, -20.0, 40.0, -1.0),
-    ms!("RightHand.Thumb.Spread", "Right Thumb Proximal", Y, 0.0, 25.0, -1.0),
-    ms!("RightHand.Thumb.2 Stretched", "Right Thumb Intermediate", Z, -35.0, 35.0, -1.0),
-    ms!("RightHand.Thumb.3 Stretched", "Right Thumb Distal", Z, -35.0, 35.0, -1.0),
-    ms!("RightHand.Index.1 Stretched", "Right Index Proximal", Z, -40.0, 60.0, -1.0),
-    ms!("RightHand.Index.Spread", "Right Index Proximal", Y, 0.0, 20.0, -1.0),
-    ms!("RightHand.Index.2 Stretched", "Right Index Intermediate", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Index.3 Stretched", "Right Index Distal", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Middle.1 Stretched", "Right Middle Proximal", Z, -40.0, 60.0, -1.0),
-    ms!("RightHand.Middle.Spread", "Right Middle Proximal", Y, 0.0, 15.0, -1.0),
-    ms!("RightHand.Middle.2 Stretched", "Right Middle Intermediate", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Middle.3 Stretched", "Right Middle Distal", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Ring.1 Stretched", "Right Ring Proximal", Z, -40.0, 60.0, -1.0),
-    ms!("RightHand.Ring.Spread", "Right Ring Proximal", Y, 0.0, 15.0, -1.0),
-    ms!("RightHand.Ring.2 Stretched", "Right Ring Intermediate", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Ring.3 Stretched", "Right Ring Distal", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Little.1 Stretched", "Right Little Proximal", Z, -40.0, 60.0, -1.0),
-    ms!("RightHand.Little.Spread", "Right Little Proximal", Y, 0.0, 20.0, -1.0),
-    ms!("RightHand.Little.2 Stretched", "Right Little Intermediate", Z, -45.0, 45.0, -1.0),
-    ms!("RightHand.Little.3 Stretched", "Right Little Distal", Z, -45.0, 45.0, -1.0),
+    ms!("Spine Front-Back", "Spine", 6, 2, -40.0, 40.0),
+    ms!("Spine Left-Right", "Spine", 6, 1, -40.0, 40.0),
+    ms!("Spine Twist Left-Right", "Spine", 6, 0, -40.0, 40.0),
+    ms!("Chest Front-Back", "Chest", 7, 2, -40.0, 40.0),
+    ms!("Chest Left-Right", "Chest", 7, 1, -40.0, 40.0),
+    ms!("Chest Twist Left-Right", "Chest", 7, 0, -40.0, 40.0),
+    ms!("UpperChest Front-Back", "UpperChest", 53, 2, -20.0, 20.0),
+    ms!("UpperChest Left-Right", "UpperChest", 53, 1, -20.0, 20.0),
+    ms!("UpperChest Twist Left-Right", "UpperChest", 53, 0, -20.0, 20.0),
+    ms!("Neck Nod Down-Up", "Neck", 8, 2, -40.0, 40.0),
+    ms!("Neck Tilt Left-Right", "Neck", 8, 1, -40.0, 40.0),
+    ms!("Neck Turn Left-Right", "Neck", 8, 0, -40.0, 40.0),
+    ms!("Head Nod Down-Up", "Head", 9, 2, -40.0, 40.0),
+    ms!("Head Tilt Left-Right", "Head", 9, 1, -40.0, 40.0),
+    ms!("Head Turn Left-Right", "Head", 9, 0, -40.0, 40.0),
+    ms!("Left Eye Down-Up", "LeftEye", 20, 2, -10.0, 15.0),
+    ms!("Left Eye In-Out", "LeftEye", 20, 1, -20.0, 20.0),
+    ms!("Right Eye Down-Up", "RightEye", 21, 2, -10.0, 15.0),
+    ms!("Right Eye In-Out", "RightEye", 21, 1, -20.0, 20.0),
+    ms!("Jaw Close", "Jaw", 22, 2, -10.0, 10.0),
+    ms!("Jaw Left-Right", "Jaw", 22, 1, -10.0, 10.0),
+    ms!("Left Upper Leg Front-Back", "LeftUpperLeg", 0, 2, -90.0, 50.0),
+    ms!("Left Upper Leg In-Out", "LeftUpperLeg", 0, 1, -60.0, 60.0),
+    ms!("Left Upper Leg Twist In-Out", "LeftUpperLeg", 0, 0, -60.0, 60.0),
+    ms!("Left Lower Leg Stretch", "LeftLowerLeg", 2, 2, -80.0, 80.0),
+    ms!("Left Lower Leg Twist In-Out", "LeftLowerLeg", 2, 0, -90.0, 90.0),
+    ms!("Left Foot Up-Down", "LeftFoot", 4, 2, -50.0, 50.0),
+    ms!("Left Foot Twist In-Out", "LeftFoot", 4, 1, -30.0, 30.0),
+    ms!("Left Toes Up-Down", "LeftToes", 18, 2, -50.0, 50.0),
+    ms!("Right Upper Leg Front-Back", "RightUpperLeg", 1, 2, -90.0, 50.0),
+    ms!("Right Upper Leg In-Out", "RightUpperLeg", 1, 1, -60.0, 60.0),
+    ms!("Right Upper Leg Twist In-Out", "RightUpperLeg", 1, 0, -60.0, 60.0),
+    ms!("Right Lower Leg Stretch", "RightLowerLeg", 3, 2, -80.0, 80.0),
+    ms!("Right Lower Leg Twist In-Out", "RightLowerLeg", 3, 0, -90.0, 90.0),
+    ms!("Right Foot Up-Down", "RightFoot", 5, 2, -50.0, 50.0),
+    ms!("Right Foot Twist In-Out", "RightFoot", 5, 1, -30.0, 30.0),
+    ms!("Right Toes Up-Down", "RightToes", 19, 2, -50.0, 50.0),
+    ms!("Left Shoulder Down-Up", "LeftShoulder", 10, 2, -15.0, 30.0),
+    ms!("Left Shoulder Front-Back", "LeftShoulder", 10, 1, -15.0, 15.0),
+    ms!("Left Arm Down-Up", "LeftUpperArm", 12, 2, -60.0, 100.0),
+    ms!("Left Arm Front-Back", "LeftUpperArm", 12, 1, -100.0, 100.0),
+    ms!("Left Arm Twist In-Out", "LeftUpperArm", 12, 0, -90.0, 90.0),
+    ms!("Left Forearm Stretch", "LeftLowerArm", 14, 2, -80.0, 80.0),
+    ms!("Left Forearm Twist In-Out", "LeftLowerArm", 14, 0, -90.0, 90.0),
+    ms!("Left Hand Down-Up", "LeftHand", 16, 2, -80.0, 80.0),
+    ms!("Left Hand In-Out", "LeftHand", 16, 1, -40.0, 40.0),
+    ms!("Right Shoulder Down-Up", "RightShoulder", 11, 2, -15.0, 30.0),
+    ms!("Right Shoulder Front-Back", "RightShoulder", 11, 1, -15.0, 15.0),
+    ms!("Right Arm Down-Up", "RightUpperArm", 13, 2, -60.0, 100.0),
+    ms!("Right Arm Front-Back", "RightUpperArm", 13, 1, -100.0, 100.0),
+    ms!("Right Arm Twist In-Out", "RightUpperArm", 13, 0, -90.0, 90.0),
+    ms!("Right Forearm Stretch", "RightLowerArm", 15, 2, -80.0, 80.0),
+    ms!("Right Forearm Twist In-Out", "RightLowerArm", 15, 0, -90.0, 90.0),
+    ms!("Right Hand Down-Up", "RightHand", 17, 2, -80.0, 80.0),
+    ms!("Right Hand In-Out", "RightHand", 17, 1, -40.0, 40.0),
+    ms!("LeftHand.Thumb.1 Stretched", "Left Thumb Proximal", 23, 2, -20.0, 20.0),
+    ms!("LeftHand.Thumb.Spread", "Left Thumb Proximal", 23, 1, -25.0, 25.0),
+    ms!("LeftHand.Thumb.2 Stretched", "Left Thumb Intermediate", 24, 2, -40.0, 35.0),
+    ms!("LeftHand.Thumb.3 Stretched", "Left Thumb Distal", 25, 2, -40.0, 35.0),
+    ms!("LeftHand.Index.1 Stretched", "Left Index Proximal", 26, 2, -50.0, 50.0),
+    ms!("LeftHand.Index.Spread", "Left Index Proximal", 26, 1, -20.0, 20.0),
+    ms!("LeftHand.Index.2 Stretched", "Left Index Intermediate", 27, 2, -45.0, 45.0),
+    ms!("LeftHand.Index.3 Stretched", "Left Index Distal", 28, 2, -45.0, 45.0),
+    ms!("LeftHand.Middle.1 Stretched", "Left Middle Proximal", 29, 2, -50.0, 50.0),
+    ms!("LeftHand.Middle.Spread", "Left Middle Proximal", 29, 1, -7.5, 7.5),
+    ms!("LeftHand.Middle.2 Stretched", "Left Middle Intermediate", 30, 2, -45.0, 45.0),
+    ms!("LeftHand.Middle.3 Stretched", "Left Middle Distal", 31, 2, -45.0, 45.0),
+    ms!("LeftHand.Ring.1 Stretched", "Left Ring Proximal", 32, 2, -50.0, 50.0),
+    ms!("LeftHand.Ring.Spread", "Left Ring Proximal", 32, 1, -7.5, 7.5),
+    ms!("LeftHand.Ring.2 Stretched", "Left Ring Intermediate", 33, 2, -45.0, 45.0),
+    ms!("LeftHand.Ring.3 Stretched", "Left Ring Distal", 34, 2, -45.0, 45.0),
+    ms!("LeftHand.Little.1 Stretched", "Left Little Proximal", 35, 2, -50.0, 50.0),
+    ms!("LeftHand.Little.Spread", "Left Little Proximal", 35, 1, -20.0, 20.0),
+    ms!("LeftHand.Little.2 Stretched", "Left Little Intermediate", 36, 2, -45.0, 45.0),
+    ms!("LeftHand.Little.3 Stretched", "Left Little Distal", 37, 2, -45.0, 45.0),
+    ms!("RightHand.Thumb.1 Stretched", "Right Thumb Proximal", 38, 2, -20.0, 20.0),
+    ms!("RightHand.Thumb.Spread", "Right Thumb Proximal", 38, 1, -25.0, 25.0),
+    ms!("RightHand.Thumb.2 Stretched", "Right Thumb Intermediate", 39, 2, -40.0, 35.0),
+    ms!("RightHand.Thumb.3 Stretched", "Right Thumb Distal", 40, 2, -40.0, 35.0),
+    ms!("RightHand.Index.1 Stretched", "Right Index Proximal", 41, 2, -50.0, 50.0),
+    ms!("RightHand.Index.Spread", "Right Index Proximal", 41, 1, -20.0, 20.0),
+    ms!("RightHand.Index.2 Stretched", "Right Index Intermediate", 42, 2, -45.0, 45.0),
+    ms!("RightHand.Index.3 Stretched", "Right Index Distal", 43, 2, -45.0, 45.0),
+    ms!("RightHand.Middle.1 Stretched", "Right Middle Proximal", 44, 2, -50.0, 50.0),
+    ms!("RightHand.Middle.Spread", "Right Middle Proximal", 44, 1, -7.5, 7.5),
+    ms!("RightHand.Middle.2 Stretched", "Right Middle Intermediate", 45, 2, -45.0, 45.0),
+    ms!("RightHand.Middle.3 Stretched", "Right Middle Distal", 46, 2, -45.0, 45.0),
+    ms!("RightHand.Ring.1 Stretched", "Right Ring Proximal", 47, 2, -50.0, 50.0),
+    ms!("RightHand.Ring.Spread", "Right Ring Proximal", 47, 1, -7.5, 7.5),
+    ms!("RightHand.Ring.2 Stretched", "Right Ring Intermediate", 48, 2, -45.0, 45.0),
+    ms!("RightHand.Ring.3 Stretched", "Right Ring Distal", 49, 2, -45.0, 45.0),
+    ms!("RightHand.Little.1 Stretched", "Right Little Proximal", 50, 2, -50.0, 50.0),
+    ms!("RightHand.Little.Spread", "Right Little Proximal", 50, 1, -20.0, 20.0),
+    ms!("RightHand.Little.2 Stretched", "Right Little Intermediate", 51, 2, -45.0, 45.0),
+    ms!("RightHand.Little.3 Stretched", "Right Little Distal", 52, 2, -45.0, 45.0),
 ];
 
 fn find_muscle_index(attr: &str) -> Option<usize> {
     MUSCLE_TABLE.iter().position(|m| m.muscle_name == attr)
 }
 
-/// Fast streaming parser for Unity `.anim` YAML files (`m_FloatCurves` + `m_AnimationClipSettings`).
+/// Fast streaming parser for Unity `.anim` YAML files
+/// (`m_FloatCurves`, `m_EulerCurves`, `m_RotationCurves`, and `m_AnimationClipSettings`).
 /// Avoids building full YAML DOMs for multi-megabyte motion clips.
 pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        FloatCurves,
+        EulerCurves,
+        RotationCurves,
+        ClipSettings,
+    }
+
     let mut clip = HumanoidAnimClip::default();
-    let mut in_float_curves = false;
-    let mut in_clip_settings = false;
+    let mut section = Section::None;
     let mut in_curve_keys = false;
 
+    // Scalar keyframe state (`m_FloatCurves`)
     let mut cur_keys: Vec<FloatKeyframe> = Vec::new();
     let mut cur_time: Option<f32> = None;
     let mut cur_val: Option<f32> = None;
@@ -281,11 +437,25 @@ pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
     let mut cur_path = String::new();
     let mut seen_attrs: HashSet<(String, String)> = HashSet::new();
 
-    let flush_key = |keys: &mut Vec<FloatKeyframe>,
-                     t: &mut Option<f32>,
-                     v: &mut Option<f32>,
-                     in_s: &mut f32,
-                     out_s: &mut f32| {
+    // Vec3 / Vec4 keyframe state (`m_EulerCurves` / `m_RotationCurves`)
+    let mut cur_vec3_keys: [Vec<FloatKeyframe>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut cur_vec3_val: Option<[f32; 3]> = None;
+    let mut cur_vec3_in: [f32; 3] = [0.0; 3];
+    let mut cur_vec3_out: [f32; 3] = [0.0; 3];
+    let mut seen_euler_paths: HashSet<String> = HashSet::new();
+
+    let mut cur_vec4_keys: [Vec<FloatKeyframe>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut cur_vec4_val: Option<[f32; 4]> = None;
+    let mut cur_vec4_in: [f32; 4] = [0.0; 4];
+    let mut cur_vec4_out: [f32; 4] = [0.0; 4];
+    let mut seen_rot_paths: HashSet<String> = HashSet::new();
+
+    let flush_scalar_key = |keys: &mut Vec<FloatKeyframe>,
+                            t: &mut Option<f32>,
+                            v: &mut Option<f32>,
+                            in_s: &mut f32,
+                            out_s: &mut f32| {
         if let (Some(tv), Some(vv)) = (t.take(), v.take()) {
             keys.push(FloatKeyframe {
                 time: tv,
@@ -298,11 +468,49 @@ pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
         *out_s = 0.0;
     };
 
-    let commit_curve = |clip: &mut HumanoidAnimClip,
-                        seen: &mut HashSet<(String, String)>,
-                        attr: &str,
-                        path: &str,
-                        keys: Vec<FloatKeyframe>| {
+    let flush_vec3_key = |keys: &mut [Vec<FloatKeyframe>; 3],
+                          t: &mut Option<f32>,
+                          v: &mut Option<[f32; 3]>,
+                          in_s: &mut [f32; 3],
+                          out_s: &mut [f32; 3]| {
+        if let (Some(tv), Some(vv)) = (t.take(), v.take()) {
+            for i in 0..3 {
+                keys[i].push(FloatKeyframe {
+                    time: tv,
+                    value: vv[i],
+                    in_slope: in_s[i],
+                    out_slope: out_s[i],
+                });
+            }
+        }
+        *in_s = [0.0; 3];
+        *out_s = [0.0; 3];
+    };
+
+    let flush_vec4_key = |keys: &mut [Vec<FloatKeyframe>; 4],
+                          t: &mut Option<f32>,
+                          v: &mut Option<[f32; 4]>,
+                          in_s: &mut [f32; 4],
+                          out_s: &mut [f32; 4]| {
+        if let (Some(tv), Some(vv)) = (t.take(), v.take()) {
+            for i in 0..4 {
+                keys[i].push(FloatKeyframe {
+                    time: tv,
+                    value: vv[i],
+                    in_slope: in_s[i],
+                    out_slope: out_s[i],
+                });
+            }
+        }
+        *in_s = [0.0; 4];
+        *out_s = [0.0; 4];
+    };
+
+    let commit_float_curve = |clip: &mut HumanoidAnimClip,
+                              seen: &mut HashSet<(String, String)>,
+                              attr: &str,
+                              path: &str,
+                              keys: Vec<FloatKeyframe>| {
         if attr.is_empty() || keys.is_empty() {
             return;
         }
@@ -354,101 +562,139 @@ pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
         }
     };
 
+    let commit_euler_curve = |clip: &mut HumanoidAnimClip,
+                              seen: &mut HashSet<String>,
+                              path: &str,
+                              keys: &mut [Vec<FloatKeyframe>; 3]| {
+        if path.is_empty() || keys[0].is_empty() {
+            for k in keys.iter_mut() {
+                k.clear();
+            }
+            return;
+        }
+        let k0 = std::mem::take(&mut keys[0]);
+        let k1 = std::mem::take(&mut keys[1]);
+        let k2 = std::mem::take(&mut keys[2]);
+        if !seen.insert(path.to_string()) {
+            return;
+        }
+        clip.euler_curves.push(BoneEulerCurve {
+            path: path.to_string(),
+            xyz_deg: [
+                FloatCurve { keys: k0 },
+                FloatCurve { keys: k1 },
+                FloatCurve { keys: k2 },
+            ],
+        });
+    };
+
+    let commit_rot_curve = |clip: &mut HumanoidAnimClip,
+                            seen: &mut HashSet<String>,
+                            path: &str,
+                            keys: &mut [Vec<FloatKeyframe>; 4]| {
+        if path.is_empty() || keys[0].is_empty() {
+            for k in keys.iter_mut() {
+                k.clear();
+            }
+            return;
+        }
+        let k0 = std::mem::take(&mut keys[0]);
+        let k1 = std::mem::take(&mut keys[1]);
+        let k2 = std::mem::take(&mut keys[2]);
+        let k3 = std::mem::take(&mut keys[3]);
+        if !seen.insert(path.to_string()) {
+            return;
+        }
+        clip.rotation_curves.push(BoneRotationCurve {
+            path: path.to_string(),
+            xyzw: [
+                FloatCurve { keys: k0 },
+                FloatCurve { keys: k1 },
+                FloatCurve { keys: k2 },
+                FloatCurve { keys: k3 },
+            ],
+        });
+    };
+
     for raw_line in yaml.lines() {
         let trimmed = raw_line.trim_end_matches('\r');
         let indent = trimmed.len() - trimmed.trim_start_matches(' ').len();
         let content = &trimmed[indent..];
 
-        // Top-level AnimationClip fields (indent == 2, excluding list items `  - ...`)
+        // Top-level AnimationClip fields (indent == 2)
         if indent == 2 {
-            if in_float_curves && content.starts_with("- ") {
-                // Start of next item in m_FloatCurves
-                flush_key(
-                    &mut cur_keys,
-                    &mut cur_time,
-                    &mut cur_val,
-                    &mut cur_in_slope,
-                    &mut cur_out_slope,
-                );
-                commit_curve(
-                    &mut clip,
-                    &mut seen_attrs,
-                    &cur_attr,
-                    &cur_path,
-                    std::mem::take(&mut cur_keys),
-                );
-                cur_attr.clear();
-                cur_path.clear();
-                in_curve_keys = false;
-                continue;
-            }
-            if in_float_curves {
-                flush_key(
-                    &mut cur_keys,
-                    &mut cur_time,
-                    &mut cur_val,
-                    &mut cur_in_slope,
-                    &mut cur_out_slope,
-                );
-                commit_curve(
-                    &mut clip,
-                    &mut seen_attrs,
-                    &cur_attr,
-                    &cur_path,
-                    std::mem::take(&mut cur_keys),
-                );
-                cur_attr.clear();
-                cur_path.clear();
-            }
-            in_float_curves = content.starts_with("m_FloatCurves:");
-            in_clip_settings = content.starts_with("m_AnimationClipSettings:");
-            in_curve_keys = false;
-            continue;
-        }
-
-        if in_clip_settings && indent == 4 {
-            if let Some(v) = content.strip_prefix("m_StopTime:") {
-                if let Ok(f) = v.trim().parse::<f32>() {
-                    clip.stop_time = f;
+            if content.starts_with("- ") {
+                match section {
+                    Section::FloatCurves => {
+                        flush_scalar_key(
+                            &mut cur_keys,
+                            &mut cur_time,
+                            &mut cur_val,
+                            &mut cur_in_slope,
+                            &mut cur_out_slope,
+                        );
+                        commit_float_curve(
+                            &mut clip,
+                            &mut seen_attrs,
+                            &cur_attr,
+                            &cur_path,
+                            std::mem::take(&mut cur_keys),
+                        );
+                        cur_attr.clear();
+                        cur_path.clear();
+                        in_curve_keys = false;
+                        continue;
+                    }
+                    Section::EulerCurves => {
+                        flush_vec3_key(
+                            &mut cur_vec3_keys,
+                            &mut cur_time,
+                            &mut cur_vec3_val,
+                            &mut cur_vec3_in,
+                            &mut cur_vec3_out,
+                        );
+                        commit_euler_curve(
+                            &mut clip,
+                            &mut seen_euler_paths,
+                            &cur_path,
+                            &mut cur_vec3_keys,
+                        );
+                        cur_path.clear();
+                        in_curve_keys = false;
+                        continue;
+                    }
+                    Section::RotationCurves => {
+                        flush_vec4_key(
+                            &mut cur_vec4_keys,
+                            &mut cur_time,
+                            &mut cur_vec4_val,
+                            &mut cur_vec4_in,
+                            &mut cur_vec4_out,
+                        );
+                        commit_rot_curve(
+                            &mut clip,
+                            &mut seen_rot_paths,
+                            &cur_path,
+                            &mut cur_vec4_keys,
+                        );
+                        cur_path.clear();
+                        in_curve_keys = false;
+                        continue;
+                    }
+                    _ => {}
                 }
-            } else if let Some(v) = content.strip_prefix("m_LoopTime:") {
-                clip.loop_time = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
             }
-            continue;
-        }
-
-        if !in_float_curves {
-            continue;
-        }
-
-        // Start of a new float curve item (indent == 2 is handled above; list items are at indent == 2 with "- " or indent == 2)
-        // In Unity YAML, list items under `  m_FloatCurves:` start with `  - serializedVersion:` (indent == 2!)
-        // Wait: `  - ` has indent == 2! Let's handle that carefully below.
-        if indent == 4 {
-            if content.starts_with("attribute:") {
-                flush_key(
-                    &mut cur_keys,
-                    &mut cur_time,
-                    &mut cur_val,
-                    &mut cur_in_slope,
-                    &mut cur_out_slope,
-                );
-                in_curve_keys = false;
-                cur_attr = content["attribute:".len()..]
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .to_string();
-            } else if content.starts_with("path:") {
-                cur_path = content["path:".len()..]
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-                    .to_string();
-            } else if content.starts_with("classID:") || content.starts_with("script:") {
-                // Commit curve once we have attribute + path
-                if !cur_attr.is_empty() && !cur_keys.is_empty() {
-                    commit_curve(
+            // Leaving previous section: flush any pending item
+            match section {
+                Section::FloatCurves => {
+                    flush_scalar_key(
+                        &mut cur_keys,
+                        &mut cur_time,
+                        &mut cur_val,
+                        &mut cur_in_slope,
+                        &mut cur_out_slope,
+                    );
+                    commit_float_curve(
                         &mut clip,
                         &mut seen_attrs,
                         &cur_attr,
@@ -458,56 +704,294 @@ pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
                     cur_attr.clear();
                     cur_path.clear();
                 }
+                Section::EulerCurves => {
+                    flush_vec3_key(
+                        &mut cur_vec3_keys,
+                        &mut cur_time,
+                        &mut cur_vec3_val,
+                        &mut cur_vec3_in,
+                        &mut cur_vec3_out,
+                    );
+                    commit_euler_curve(
+                        &mut clip,
+                        &mut seen_euler_paths,
+                        &cur_path,
+                        &mut cur_vec3_keys,
+                    );
+                    cur_path.clear();
+                }
+                Section::RotationCurves => {
+                    flush_vec4_key(
+                        &mut cur_vec4_keys,
+                        &mut cur_time,
+                        &mut cur_vec4_val,
+                        &mut cur_vec4_in,
+                        &mut cur_vec4_out,
+                    );
+                    commit_rot_curve(
+                        &mut clip,
+                        &mut seen_rot_paths,
+                        &cur_path,
+                        &mut cur_vec4_keys,
+                    );
+                    cur_path.clear();
+                }
+                _ => {}
             }
+            section = if content.starts_with("m_FloatCurves:") {
+                Section::FloatCurves
+            } else if content.starts_with("m_EulerCurves:") {
+                Section::EulerCurves
+            } else if content.starts_with("m_RotationCurves:") {
+                Section::RotationCurves
+            } else if content.starts_with("m_AnimationClipSettings:") {
+                Section::ClipSettings
+            } else {
+                Section::None
+            };
+            in_curve_keys = false;
             continue;
         }
 
-        if indent == 6 && content.starts_with("m_Curve:") {
-            in_curve_keys = true;
-            continue;
-        }
-
-        if in_curve_keys {
-            if indent == 6 && content.starts_with("- ") {
-                flush_key(
-                    &mut cur_keys,
-                    &mut cur_time,
-                    &mut cur_val,
-                    &mut cur_in_slope,
-                    &mut cur_out_slope,
-                );
-                let after = content[2..].trim();
-                if let Some(v) = after.strip_prefix("time:") {
-                    cur_time = v.trim().parse::<f32>().ok();
-                }
-            } else if indent == 8 {
-                if let Some(v) = content.strip_prefix("time:") {
-                    cur_time = v.trim().parse::<f32>().ok();
-                } else if let Some(v) = content.strip_prefix("value:") {
-                    cur_val = v.trim().parse::<f32>().ok();
-                } else if let Some(v) = content.strip_prefix("inSlope:") {
-                    cur_in_slope = parse_unity_float(v.trim());
-                } else if let Some(v) = content.strip_prefix("outSlope:") {
-                    cur_out_slope = parse_unity_float(v.trim());
+        match section {
+            Section::ClipSettings => {
+                if indent == 4 {
+                    if let Some(v) = content.strip_prefix("m_StopTime:") {
+                        if let Ok(f) = v.trim().parse::<f32>() {
+                            clip.stop_time = f;
+                        }
+                    } else if let Some(v) = content.strip_prefix("m_LoopTime:") {
+                        clip.loop_time =
+                            v.trim() == "1" || v.trim().eq_ignore_ascii_case("true");
+                    }
                 }
             }
+            Section::FloatCurves => {
+                if indent == 4 {
+                    if content.starts_with("attribute:") {
+                        flush_scalar_key(
+                            &mut cur_keys,
+                            &mut cur_time,
+                            &mut cur_val,
+                            &mut cur_in_slope,
+                            &mut cur_out_slope,
+                        );
+                        in_curve_keys = false;
+                        cur_attr = super::unity_yaml::unquote_scalar(&content["attribute:".len()..]);
+                    } else if content.starts_with("path:") {
+                        cur_path = super::unity_yaml::unquote_scalar(&content["path:".len()..]);
+                    } else if content.starts_with("classID:") || content.starts_with("script:") {
+                        if !cur_attr.is_empty() && !cur_keys.is_empty() {
+                            commit_float_curve(
+                                &mut clip,
+                                &mut seen_attrs,
+                                &cur_attr,
+                                &cur_path,
+                                std::mem::take(&mut cur_keys),
+                            );
+                            cur_attr.clear();
+                            cur_path.clear();
+                        }
+                    }
+                    continue;
+                }
+                if indent == 6 && content.starts_with("m_Curve:") {
+                    in_curve_keys = true;
+                    continue;
+                }
+                if in_curve_keys {
+                    if indent == 6 && content.starts_with("- ") {
+                        flush_scalar_key(
+                            &mut cur_keys,
+                            &mut cur_time,
+                            &mut cur_val,
+                            &mut cur_in_slope,
+                            &mut cur_out_slope,
+                        );
+                        let after = content[2..].trim();
+                        if let Some(v) = after.strip_prefix("time:") {
+                            cur_time = v.trim().parse::<f32>().ok();
+                        }
+                    } else if indent == 6 {
+                        in_curve_keys = false;
+                    } else if indent == 8 {
+                        if let Some(v) = content.strip_prefix("time:") {
+                            cur_time = v.trim().parse::<f32>().ok();
+                        } else if let Some(v) = content.strip_prefix("value:") {
+                            cur_val = v.trim().parse::<f32>().ok();
+                        } else if let Some(v) = content.strip_prefix("inSlope:") {
+                            cur_in_slope = parse_unity_float(v.trim());
+                        } else if let Some(v) = content.strip_prefix("outSlope:") {
+                            cur_out_slope = parse_unity_float(v.trim());
+                        }
+                    }
+                }
+            }
+            Section::EulerCurves => {
+                if indent == 4 && content.starts_with("path:") {
+                    flush_vec3_key(
+                        &mut cur_vec3_keys,
+                        &mut cur_time,
+                        &mut cur_vec3_val,
+                        &mut cur_vec3_in,
+                        &mut cur_vec3_out,
+                    );
+                    in_curve_keys = false;
+                    cur_path = super::unity_yaml::unquote_scalar(&content["path:".len()..]);
+                    commit_euler_curve(
+                        &mut clip,
+                        &mut seen_euler_paths,
+                        &cur_path,
+                        &mut cur_vec3_keys,
+                    );
+                    cur_path.clear();
+                    continue;
+                }
+                if indent == 6 && content.starts_with("m_Curve:") {
+                    in_curve_keys = true;
+                    continue;
+                }
+                if in_curve_keys {
+                    if indent == 6 && content.starts_with("- ") {
+                        flush_vec3_key(
+                            &mut cur_vec3_keys,
+                            &mut cur_time,
+                            &mut cur_vec3_val,
+                            &mut cur_vec3_in,
+                            &mut cur_vec3_out,
+                        );
+                        let after = content[2..].trim();
+                        if let Some(v) = after.strip_prefix("time:") {
+                            cur_time = v.trim().parse::<f32>().ok();
+                        }
+                    } else if indent == 6 {
+                        in_curve_keys = false;
+                    } else if indent == 8 {
+                        if let Some(v) = content.strip_prefix("time:") {
+                            cur_time = v.trim().parse::<f32>().ok();
+                        } else if let Some(v) = content.strip_prefix("value:") {
+                            cur_vec3_val = parse_unity_vec3(v.trim());
+                        } else if let Some(v) = content.strip_prefix("inSlope:") {
+                            if let Some(s) = parse_unity_vec3(v.trim()) {
+                                cur_vec3_in = s;
+                            }
+                        } else if let Some(v) = content.strip_prefix("outSlope:") {
+                            if let Some(s) = parse_unity_vec3(v.trim()) {
+                                cur_vec3_out = s;
+                            }
+                        }
+                    }
+                }
+            }
+            Section::RotationCurves => {
+                if indent == 4 && content.starts_with("path:") {
+                    flush_vec4_key(
+                        &mut cur_vec4_keys,
+                        &mut cur_time,
+                        &mut cur_vec4_val,
+                        &mut cur_vec4_in,
+                        &mut cur_vec4_out,
+                    );
+                    in_curve_keys = false;
+                    cur_path = super::unity_yaml::unquote_scalar(&content["path:".len()..]);
+                    commit_rot_curve(
+                        &mut clip,
+                        &mut seen_rot_paths,
+                        &cur_path,
+                        &mut cur_vec4_keys,
+                    );
+                    cur_path.clear();
+                    continue;
+                }
+                if indent == 6 && content.starts_with("m_Curve:") {
+                    in_curve_keys = true;
+                    continue;
+                }
+                if in_curve_keys {
+                    if indent == 6 && content.starts_with("- ") {
+                        flush_vec4_key(
+                            &mut cur_vec4_keys,
+                            &mut cur_time,
+                            &mut cur_vec4_val,
+                            &mut cur_vec4_in,
+                            &mut cur_vec4_out,
+                        );
+                        let after = content[2..].trim();
+                        if let Some(v) = after.strip_prefix("time:") {
+                            cur_time = v.trim().parse::<f32>().ok();
+                        }
+                    } else if indent == 6 {
+                        in_curve_keys = false;
+                    } else if indent == 8 {
+                        if let Some(v) = content.strip_prefix("time:") {
+                            cur_time = v.trim().parse::<f32>().ok();
+                        } else if let Some(v) = content.strip_prefix("value:") {
+                            cur_vec4_val = parse_unity_vec4(v.trim());
+                        } else if let Some(v) = content.strip_prefix("inSlope:") {
+                            if let Some(s) = parse_unity_vec4(v.trim()) {
+                                cur_vec4_in = s;
+                            }
+                        } else if let Some(v) = content.strip_prefix("outSlope:") {
+                            if let Some(s) = parse_unity_vec4(v.trim()) {
+                                cur_vec4_out = s;
+                            }
+                        }
+                    }
+                }
+            }
+            Section::None => {}
         }
     }
 
-    flush_key(
-        &mut cur_keys,
-        &mut cur_time,
-        &mut cur_val,
-        &mut cur_in_slope,
-        &mut cur_out_slope,
-    );
-    commit_curve(
-        &mut clip,
-        &mut seen_attrs,
-        &cur_attr,
-        &cur_path,
-        cur_keys,
-    );
+    match section {
+        Section::FloatCurves => {
+            flush_scalar_key(
+                &mut cur_keys,
+                &mut cur_time,
+                &mut cur_val,
+                &mut cur_in_slope,
+                &mut cur_out_slope,
+            );
+            commit_float_curve(
+                &mut clip,
+                &mut seen_attrs,
+                &cur_attr,
+                &cur_path,
+                cur_keys,
+            );
+        }
+        Section::EulerCurves => {
+            flush_vec3_key(
+                &mut cur_vec3_keys,
+                &mut cur_time,
+                &mut cur_vec3_val,
+                &mut cur_vec3_in,
+                &mut cur_vec3_out,
+            );
+            commit_euler_curve(
+                &mut clip,
+                &mut seen_euler_paths,
+                &cur_path,
+                &mut cur_vec3_keys,
+            );
+        }
+        Section::RotationCurves => {
+            flush_vec4_key(
+                &mut cur_vec4_keys,
+                &mut cur_time,
+                &mut cur_vec4_val,
+                &mut cur_vec4_in,
+                &mut cur_vec4_out,
+            );
+            commit_rot_curve(
+                &mut clip,
+                &mut seen_rot_paths,
+                &cur_path,
+                &mut cur_vec4_keys,
+            );
+        }
+        _ => {}
+    }
 
     if clip.stop_time <= 1e-4 {
         let mut max_t = 0.0f32;
@@ -526,6 +1010,16 @@ pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
                 max_t = max_t.max(k.time);
             }
         }
+        for ec in &clip.euler_curves {
+            if let Some(k) = ec.xyz_deg[0].keys.last() {
+                max_t = max_t.max(k.time);
+            }
+        }
+        for rc in &clip.rotation_curves {
+            if let Some(k) = rc.xyzw[0].keys.last() {
+                max_t = max_t.max(k.time);
+            }
+        }
         clip.stop_time = max_t;
     }
 
@@ -538,6 +1032,70 @@ fn parse_unity_float(s: &str) -> f32 {
         "Infinity" | ".inf" | "+.inf" => f32::INFINITY,
         "-Infinity" | "-.inf" => f32::NEG_INFINITY,
         _ => s.parse::<f32>().unwrap_or(0.0),
+    }
+}
+
+fn parse_unity_vec3(s: &str) -> Option<[f32; 3]> {
+    let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+    let mut out = [0.0f32; 3];
+    let mut mask = 0u8;
+    for part in inner.split(',') {
+        let (k, v) = part.split_once(':')?;
+        let val = parse_unity_float(v.trim());
+        match k.trim() {
+            "x" => {
+                out[0] = val;
+                mask |= 1;
+            }
+            "y" => {
+                out[1] = val;
+                mask |= 2;
+            }
+            "z" => {
+                out[2] = val;
+                mask |= 4;
+            }
+            _ => {}
+        }
+    }
+    if mask == 7 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn parse_unity_vec4(s: &str) -> Option<[f32; 4]> {
+    let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+    let mut out = [0.0f32; 4];
+    let mut mask = 0u8;
+    for part in inner.split(',') {
+        let (k, v) = part.split_once(':')?;
+        let val = parse_unity_float(v.trim());
+        match k.trim() {
+            "x" => {
+                out[0] = val;
+                mask |= 1;
+            }
+            "y" => {
+                out[1] = val;
+                mask |= 2;
+            }
+            "z" => {
+                out[2] = val;
+                mask |= 4;
+            }
+            "w" => {
+                out[3] = val;
+                mask |= 8;
+            }
+            _ => {}
+        }
+    }
+    if mask == 15 {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -1363,6 +1921,20 @@ struct CompiledMuscleClip {
     /// `(target_slot_in_runtime_bones, muscle_spec_idx, curve)`
     muscles: Vec<(usize, usize, FloatCurve)>,
     blendshapes: Vec<CompiledBlendShape>,
+    /// Non-Humanoid bone Euler curves `(bone_binding_slot, [x_deg, y_deg, z_deg])`
+    euler_curves: Vec<(usize, [FloatCurve; 3])>,
+    /// Non-Humanoid bone Quaternion curves `(bone_binding_slot, [qx, qy, qz, qw])`
+    rotation_curves: Vec<(usize, [FloatCurve; 4])>,
+    /// Unique `BoneManager` bone indices driven by `euler_curves` or `rotation_curves` in this clip.
+    animated_bone_indices: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompiledActionBoneBinding {
+    bone_idx: usize,
+    parent_bind_world_rot: Quat,
+    bind_local_rot: Quat,
+    parent_calib_inv: Quat,
 }
 
 #[derive(Clone, Debug)]
@@ -1378,7 +1950,11 @@ struct CompiledActionSequence {
 #[derive(Clone, Copy, Debug)]
 struct CompiledHumanBone {
     bone_idx: usize,
-    tpose_calib: Quat,
+    rig_idx: usize,
+    /// Inverse of cumulative T-Pose calibration of the nearest calibrated ancestor (`A_p^{-1}`).
+    parent_calib_inv: Quat,
+    /// Cumulative T-Pose calibration of this bone (`A_b = C_b * A_p`).
+    self_calib: Quat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1402,6 +1978,8 @@ pub(crate) struct VrcActionRuntime {
     basis_quat: Quat,
     /// Ordered list of mapped humanoid bones (parents before children)
     human_bones: Vec<CompiledHumanBone>,
+    /// Bindings for non-Humanoid bones animated by `m_EulerCurves` / `m_RotationCurves`
+    bone_bindings: Vec<CompiledActionBoneBinding>,
     phase: ActionPhase,
 }
 
@@ -1479,6 +2057,8 @@ impl VrcActionRuntime {
         bone_set: &BoneManager,
         fbx_humanoid_bones: &HashMap<String, String>, // fbx_bone_name -> unity_human_name
         fbx_node_names: &[String],
+        fbx_summary: Option<&super::fbx_loader::FbxSceneSummary>,
+        basis_rot: Quat,
         virtual_bone_offset: usize,
         morph_lookup: &HashMap<String, usize>,
     ) -> Option<Self> {
@@ -1564,7 +2144,6 @@ impl VrcActionRuntime {
             ("RightUpperLeg", "RightLowerLeg", -basis_up),
             ("RightLowerLeg", "RightFoot", -basis_up),
         ];
-        let mut bone_tpose_calib: HashMap<usize, Quat> = HashMap::new();
         for &(parent_h, child_h, target_dir) in limb_tpose_targets {
             let (Some(p_idx), Some(c_idx)) = (resolve_human_bone(parent_h), resolve_human_bone(child_h)) else {
                 continue;
@@ -1600,7 +2179,6 @@ impl VrcActionRuntime {
             } else {
                 Quat::IDENTITY
             };
-            bone_tpose_calib.insert(p_idx, local_q);
             calib_accum.insert(p_idx, (local_q * ancestor_q).normalize());
         }
 
@@ -1610,17 +2188,67 @@ impl VrcActionRuntime {
             }
             if let Some(bi) = resolve_human_bone(spec.human_bone) {
                 let slot = human_bones.len();
-                let tpose_calib = bone_tpose_calib.get(&bi).copied().unwrap_or(Quat::IDENTITY);
+                // Find nearest calibrated ancestor so descendants (e.g. LowerArm, Hand, Fingers)
+                // conjugate out A-Pose parent calibration: anim_rot = A_p^{-1} * q_model * A_b
+                let mut parent_calib = Quat::IDENTITY;
+                if let Some(bone) = bone_set.get_bone(bi) {
+                    let mut cur_p = bone.parent_index;
+                    let mut guard = 0;
+                    while cur_p >= 0 && guard < 16 {
+                        if let Some(&q) = calib_accum.get(&(cur_p as usize)) {
+                            parent_calib = q;
+                            break;
+                        }
+                        cur_p = bone_set
+                            .get_bone(cur_p as usize)
+                            .map(|b| b.parent_index)
+                            .unwrap_or(-1);
+                        guard += 1;
+                    }
+                }
+                let self_calib = calib_accum.get(&bi).copied().unwrap_or(parent_calib);
                 human_bones.push(CompiledHumanBone {
                     bone_idx: bi,
-                    tpose_calib,
+                    rig_idx: spec.rig_idx,
+                    parent_calib_inv: parent_calib.conjugate(),
+                    self_calib,
                 });
                 human_to_slot.insert(spec.human_bone, slot);
             }
         }
 
+        // 3b. Prepare FBX node lookup & bind world rotations for non-Humanoid bone curves
+        //     (`m_EulerCurves` / `m_RotationCurves`, e.g. tail/ears in AFK clips).
+        let mut fbx_world_rots: Vec<Quat> = Vec::new();
+        let mut by_parent_leaf: HashMap<(Option<String>, String), usize> = HashMap::new();
+        let mut by_leaf: HashMap<String, usize> = HashMap::new();
+        if let Some(summary) = fbx_summary {
+            fbx_world_rots = summary
+                .nodes
+                .iter()
+                .map(|n| {
+                    let (_, r, _) = n.node_to_world.to_scale_rotation_translation();
+                    if r.is_finite() {
+                        r.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    }
+                })
+                .collect();
+            for (i, node) in summary.nodes.iter().enumerate() {
+                let p_name = node
+                    .parent
+                    .and_then(|pi| summary.nodes.get(pi))
+                    .map(|pn| pn.name.clone());
+                by_parent_leaf.insert((p_name, node.name.clone()), i);
+                by_leaf.entry(node.name.clone()).or_insert(i);
+            }
+        }
+        let mut node_to_bone_binding: HashMap<usize, usize> = HashMap::new();
+        let mut bone_bindings: Vec<CompiledActionBoneBinding> = Vec::new();
+
         // 4. Compile clips
-        let compile_clip = |clip: &HumanoidAnimClip| -> CompiledMuscleClip {
+        let mut compile_clip = |clip: &HumanoidAnimClip| -> CompiledMuscleClip {
             let mut muscles = Vec::with_capacity(clip.muscles.len());
             for (mi, curve) in &clip.muscles {
                 let spec = &MUSCLE_TABLE[*mi];
@@ -1643,6 +2271,88 @@ impl VrcActionRuntime {
                     });
                 }
             }
+
+            let mut euler_curves = Vec::new();
+            let mut rotation_curves = Vec::new();
+            let mut animated_bone_indices = Vec::new();
+            let mut animated_bone_set: HashSet<usize> = HashSet::new();
+
+            if let Some(summary) = fbx_summary {
+                let mut resolve_binding = |path: &str| -> Option<(usize, usize)> {
+                    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                    let leaf = (*segs.last()?).to_string();
+                    let parent_opt = if segs.len() >= 2 {
+                        Some(segs[segs.len() - 2].to_string())
+                    } else {
+                        None
+                    };
+                    let node_idx = if parent_opt.is_some() {
+                        by_parent_leaf
+                            .get(&(parent_opt, leaf.clone()))
+                            .or_else(|| by_leaf.get(&leaf))
+                            .copied()?
+                    } else {
+                        by_leaf.get(&leaf).copied()?
+                    };
+                    let bone_idx = node_idx + virtual_bone_offset;
+                    if bone_idx >= bone_set.bone_count() {
+                        return None;
+                    }
+                    let slot = *node_to_bone_binding.entry(node_idx).or_insert_with(|| {
+                        let parent_idx = summary.nodes[node_idx].parent;
+                        let p_world_rot_fbx = parent_idx
+                            .map(|pi| fbx_world_rots[pi])
+                            .unwrap_or(Quat::IDENTITY);
+                        let bind_local_rot =
+                            (p_world_rot_fbx.inverse() * fbx_world_rots[node_idx]).normalize();
+                        let parent_bind_world_rot = (basis_rot * p_world_rot_fbx).normalize();
+                        // Find nearest calibrated ancestor if any
+                        let mut parent_calib = Quat::IDENTITY;
+                        if let Some(bone) = bone_set.get_bone(bone_idx) {
+                            let mut cur_p = bone.parent_index;
+                            let mut guard = 0;
+                            while cur_p >= 0 && guard < 16 {
+                                if let Some(&q) = calib_accum.get(&(cur_p as usize)) {
+                                    parent_calib = q;
+                                    break;
+                                }
+                                cur_p = bone_set
+                                    .get_bone(cur_p as usize)
+                                    .map(|b| b.parent_index)
+                                    .unwrap_or(-1);
+                                guard += 1;
+                            }
+                        }
+                        let idx = bone_bindings.len();
+                        bone_bindings.push(CompiledActionBoneBinding {
+                            bone_idx,
+                            parent_bind_world_rot,
+                            bind_local_rot,
+                            parent_calib_inv: parent_calib.conjugate(),
+                        });
+                        idx
+                    });
+                    Some((slot, bone_idx))
+                };
+
+                for ec in &clip.euler_curves {
+                    if let Some((slot, bone_idx)) = resolve_binding(&ec.path) {
+                        euler_curves.push((slot, ec.xyz_deg.clone()));
+                        if animated_bone_set.insert(bone_idx) {
+                            animated_bone_indices.push(bone_idx);
+                        }
+                    }
+                }
+                for rc in &clip.rotation_curves {
+                    if let Some((slot, bone_idx)) = resolve_binding(&rc.path) {
+                        rotation_curves.push((slot, rc.xyzw.clone()));
+                        if animated_bone_set.insert(bone_idx) {
+                            animated_bone_indices.push(bone_idx);
+                        }
+                    }
+                }
+            }
+
             CompiledMuscleClip {
                 stop_time: clip.stop_time.max(0.01),
                 loop_time: clip.loop_time,
@@ -1652,6 +2362,9 @@ impl VrcActionRuntime {
                 root_q: clip.root_q.clone(),
                 muscles,
                 blendshapes,
+                euler_curves,
+                rotation_curves,
+                animated_bone_indices,
             }
         };
 
@@ -1661,12 +2374,12 @@ impl VrcActionRuntime {
             let idx = sequences.len();
             id_to_index.insert(def.id.clone(), idx);
             sequences.push(CompiledActionSequence {
-                enter: def.enter_clip.as_ref().map(&compile_clip),
-                loop_clip: def.loop_clip.as_ref().map(&compile_clip),
-                exit: def.exit_clip.as_ref().map(&compile_clip),
-                face_enter: def.face_enter_clip.as_ref().map(&compile_clip),
-                face_loop: def.face_loop_clip.as_ref().map(&compile_clip),
-                face_exit: def.face_exit_clip.as_ref().map(&compile_clip),
+                enter: def.enter_clip.as_ref().map(&mut compile_clip),
+                loop_clip: def.loop_clip.as_ref().map(&mut compile_clip),
+                exit: def.exit_clip.as_ref().map(&mut compile_clip),
+                face_enter: def.face_enter_clip.as_ref().map(&mut compile_clip),
+                face_loop: def.face_loop_clip.as_ref().map(&mut compile_clip),
+                face_exit: def.face_exit_clip.as_ref().map(&mut compile_clip),
             });
         }
 
@@ -1680,12 +2393,21 @@ impl VrcActionRuntime {
             basis_forward,
             basis_quat,
             human_bones,
+            bone_bindings,
             phase: ActionPhase::Idle,
         })
     }
 
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, ActionPhase::Idle)
+    }
+
+    /// Bone indices currently driven by non-Humanoid transform curves (`m_EulerCurves` / `m_RotationCurves`)
+    /// in the active Action clip. SpringBone physics and FX bone rotations yield to these bones while active.
+    pub fn active_animated_bone_indices(&self) -> &[usize] {
+        self.current_body_and_face()
+            .map(|(clip, _, _)| clip.animated_bone_indices.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Trigger an action by ID, or stop it when `action_id` is empty.
@@ -1847,35 +2569,73 @@ impl VrcActionRuntime {
             }
         }
 
-        // 2. Accumulate (rx, ry, rz) angles per mapped Humanoid bone
-        let mut angles: Vec<[f32; 3]> = vec![[0.0; 3]; self.human_bones.len()];
+        // 2. Accumulate Unity DOF muscle angles [twist_x, swing_y, swing_z] per mapped Humanoid bone
+        let mut muscle_rads: Vec<[f32; 3]> = vec![[0.0; 3]; self.human_bones.len()];
         let mut touched: Vec<bool> = vec![false; self.human_bones.len()];
         for &(slot, spec_idx, ref curve) in &clip.muscles {
             let spec = &MUSCLE_TABLE[spec_idx];
             let mval = curve.evaluate(time);
-            let rad = spec.angle_rad(mval);
-            match spec.axis {
-                MuscleAxis::X => angles[slot][0] += rad,
-                MuscleAxis::Y => angles[slot][1] += rad,
-                MuscleAxis::Z => angles[slot][2] += rad,
-            }
+            muscle_rads[slot][spec.slot as usize] = spec.angle_rad(mval);
             touched[slot] = true;
         }
 
-        // 3. Apply calibrated local rotation per Humanoid bone
+        // 3. Apply exact Unity swing-twist local rotation per Humanoid bone, conjugated into model space
+        //    and wrapped by T-Pose calibration (`A_p^{-1} * q_model * A_b`) so A-Pose children stay aligned.
+        let basis_inv = self.basis_quat.conjugate();
         for (slot, hb) in self.human_bones.iter().enumerate() {
-            if !touched[slot] && hb.tpose_calib == Quat::IDENTITY {
+            let has_local_calib = (hb.parent_calib_inv * hb.self_calib).w.abs() < 1.0 - 1e-6;
+            if !touched[slot] && !has_local_calib {
                 continue;
             }
-            let [ax, ay, az] = angles[slot];
-            // Compose in canonical RH character basis (Z roll, X pitch, Y yaw/twist)
-            let qx = Quat::from_axis_angle(self.basis_left, ax);
-            let qy = Quat::from_axis_angle(self.basis_up, ay);
-            let qz = Quat::from_axis_angle(self.basis_forward, az);
-            let q_muscle = (qz * qx * qy).normalize();
-            let q_final = (q_muscle * hb.tpose_calib).normalize();
+            let q_model = if touched[slot] {
+                let q_char = evaluate_human_bone_char_delta(hb.rig_idx, muscle_rads[slot]);
+                (self.basis_quat * q_char * basis_inv).normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let q_final = (hb.parent_calib_inv * q_model * hb.self_calib).normalize();
             if let Some(bone) = bone_set.get_bone_mut(hb.bone_idx) {
                 bone.animation_rotate = q_final;
+            }
+        }
+
+        // 4. Evaluate non-Humanoid bone transform curves (`m_EulerCurves` / `m_RotationCurves`, e.g. tail/ears)
+        for (bind_slot, curves) in &clip.euler_curves {
+            let b = &self.bone_bindings[*bind_slot];
+            let euler_deg = [
+                curves[0].evaluate(time),
+                curves[1].evaluate(time),
+                curves[2].evaluate(time),
+            ];
+            let l_target = super::vrc_avatar_extras::unity_euler_deg_to_rh_quat(euler_deg);
+            let local_delta = l_target * b.bind_local_rot.inverse();
+            let world_delta =
+                (b.parent_bind_world_rot * local_delta * b.parent_bind_world_rot.inverse())
+                    .normalize();
+            let q_final =
+                (b.parent_calib_inv * world_delta * b.parent_calib_inv.conjugate()).normalize();
+            if let Some(bone) = bone_set.get_bone_mut(b.bone_idx) {
+                bone.animation_rotate = q_final;
+            }
+        }
+        for (bind_slot, curves) in &clip.rotation_curves {
+            let b = &self.bone_bindings[*bind_slot];
+            let qx = curves[0].evaluate(time);
+            let qy = curves[1].evaluate(time);
+            let qz = curves[2].evaluate(time);
+            let qw = curves[3].evaluate(time);
+            let q_rh = Quat::from_xyzw(qx, -qy, -qz, qw);
+            if q_rh.length_squared() > 1e-8 {
+                let l_target = q_rh.normalize();
+                let local_delta = l_target * b.bind_local_rot.inverse();
+                let world_delta =
+                    (b.parent_bind_world_rot * local_delta * b.parent_bind_world_rot.inverse())
+                        .normalize();
+                let q_final =
+                    (b.parent_calib_inv * world_delta * b.parent_calib_inv.conjugate()).normalize();
+                if let Some(bone) = bone_set.get_bone_mut(b.bone_idx) {
+                    bone.animation_rotate = q_final;
+                }
             }
         }
     }
@@ -2055,6 +2815,8 @@ AnimationClip:
             &bone_set,
             &HashMap::new(),
             &[],
+            None,
+            Quat::IDENTITY,
             0,
             &HashMap::new(),
         )
@@ -2087,5 +2849,201 @@ AnimationClip:
         assert!(matches!(rt.phase, ActionPhase::Looping { .. }));
         rt.set_action("", false);
         assert!(!rt.is_active());
+    }
+
+    #[test]
+    fn test_thumb_muscle_rotation_directions() {
+        let eval = |muscles: &[(&str, f32)]| -> Quat {
+            let mut rads = [0.0_f32; 3];
+            let mut rig_idx = 0;
+            for &(name, val) in muscles {
+                let spec = &MUSCLE_TABLE[find_muscle_index(name).unwrap()];
+                rig_idx = spec.rig_idx;
+                rads[spec.slot as usize] = spec.angle_rad(val);
+            }
+            evaluate_human_bone_char_delta(rig_idx, rads)
+        };
+
+        // Left thumb rests ~45 deg forward-left (+X, 0, +Z)
+        let rest_l = Vec3::new(0.65, -0.08, 0.76).normalize();
+        let d_ext_l = eval(&[("LeftHand.Thumb.1 Stretched", 1.0)]) * rest_l;
+        let d_curl_l = eval(&[("LeftHand.Thumb.1 Stretched", -1.0)]) * rest_l;
+        // Stretching negative curls thumb inward (smaller +Z, larger +X)
+        assert!(d_curl_l.z < d_ext_l.z && d_curl_l.x > d_ext_l.x);
+        // Spread positive lifts thumb UP (+Y, away from palm); negative opposes DOWN (-Y)
+        let d_up_l = eval(&[("LeftHand.Thumb.Spread", 1.0)]) * rest_l;
+        let d_dn_l = eval(&[("LeftHand.Thumb.Spread", -1.0)]) * rest_l;
+        assert!(d_up_l.y > 0.15 && d_dn_l.y < -0.4);
+
+        // Right thumb mirrors across YZ plane
+        let rest_r = Vec3::new(-0.65, -0.08, 0.76).normalize();
+        let d_ext_r = eval(&[("RightHand.Thumb.1 Stretched", 1.0)]) * rest_r;
+        let d_curl_r = eval(&[("RightHand.Thumb.1 Stretched", -1.0)]) * rest_r;
+        assert!(d_curl_r.z < d_ext_r.z && d_curl_r.x < d_ext_r.x);
+        let d_up_r = eval(&[("RightHand.Thumb.Spread", 1.0)]) * rest_r;
+        let d_dn_r = eval(&[("RightHand.Thumb.Spread", -1.0)]) * rest_r;
+        assert!(d_up_r.y > 0.15 && d_dn_r.y < -0.4);
+    }
+
+    #[test]
+    fn test_arm_forearm_twist_and_asymmetric_ranges() {
+        let eval = |muscles: &[(&str, f32)]| -> Quat {
+            let mut rads = [0.0_f32; 3];
+            let mut rig_idx = 0;
+            for &(name, val) in muscles {
+                let spec = &MUSCLE_TABLE[find_muscle_index(name).unwrap()];
+                rig_idx = spec.rig_idx;
+                rads[spec.slot as usize] = spec.angle_rad(val);
+            }
+            evaluate_human_bone_char_delta(rig_idx, rads)
+        };
+
+        // 1. Bent forearm + Forearm Twist In-Out MUST twist around the bent forearm axis,
+        //    NOT swing the forearm up/down!
+        let d_bent = eval(&[("Right Forearm Stretch", 0.0)]) * (-Vec3::X);
+        let d_bent_twisted =
+            eval(&[("Right Forearm Stretch", 0.0), ("Right Forearm Twist In-Out", 0.8)])
+                * (-Vec3::X);
+        let swing_err_deg = d_bent.dot(d_bent_twisted).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            swing_err_deg < 10.0,
+            "Forearm twist should not swing bent forearm; got {swing_err_deg:.1} deg"
+        );
+
+        // 2. Left/Right UpperArm m=0 rest pose points downward & forward (~37 deg down, ~34 deg fwd)
+        let ua_l0 = eval(&[("Left Arm Down-Up", 0.0)]) * Vec3::X;
+        assert!(ua_l0.x > 0.5 && ua_l0.y < -0.4 && ua_l0.z > 0.3);
+        let ua_r0 = eval(&[("Right Arm Down-Up", 0.0)]) * (-Vec3::X);
+        assert!(ua_r0.x < -0.5 && ua_r0.y < -0.4 && ua_r0.z > 0.3);
+
+        // 3. Asymmetric Arm Down-Up: +1 raises high (+Y > 0.8), -1 lowers sharply (-Y < -0.9)
+        let ua_up = eval(&[("Left Arm Down-Up", 1.0)]) * Vec3::X;
+        let ua_dn = eval(&[("Left Arm Down-Up", -1.0)]) * Vec3::X;
+        assert!(ua_up.y > 0.8 && ua_dn.y < -0.9);
+
+        // 4. Asymmetric UpperLeg Front-Back [-90, +50]: -1 kicks high forward (+Y > 0.4, +Z > 0.8)
+        let leg_fwd = eval(&[("Left Upper Leg Front-Back", -1.0)]) * (-Vec3::Y);
+        let leg_back = eval(&[("Left Upper Leg Front-Back", 1.0)]) * (-Vec3::Y);
+        assert!(leg_fwd.z > 0.8 && leg_fwd.y > 0.4 && leg_back.z < -0.2);
+    }
+
+    #[test]
+    fn test_parse_euler_and_rotation_curves() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: MANUKA_AFK_Start_test
+  m_RotationCurves:
+  - curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: {x: 0, y: 0.70710677, z: 0, w: 0.70710677}
+        inSlope: {x: 0, y: 0, z: 0, w: 0}
+        outSlope: {x: 0, y: 0, z: 0, w: 0}
+      m_PreInfinity: 2
+      m_PostInfinity: 2
+      m_RotationOrder: 4
+    path: Armature/Hips/Ear_L
+  m_EulerCurves:
+  - curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: {x: -118.95799, y: -0.000015258789, z: -8.172974}
+        inSlope: {x: 0, y: 0, z: 0}
+        outSlope: {x: 0, y: 0, z: 0}
+      - serializedVersion: 3
+        time: 1.5
+        value: {x: -163.919, y: -26.441986, z: 105.104}
+        inSlope: {x: 0, y: 0, z: 0}
+        outSlope: {x: 0, y: 0, z: 0}
+      m_PreInfinity: 2
+      m_PostInfinity: 2
+      m_RotationOrder: 4
+    path: Armature/Hips/Manuka_tail
+  - curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: {x: -33.586002, y: -5.473, z: 2.114}
+        inSlope: {x: 0, y: 0, z: 0}
+        outSlope: {x: 0, y: 0, z: 0}
+      - serializedVersion: 3
+        time: 1.5
+        value: {x: -54.832, y: 4.7660003, z: 0.541}
+        inSlope: {x: 0, y: 0, z: 0}
+        outSlope: {x: 0, y: 0, z: 0}
+      m_PreInfinity: 2
+      m_PostInfinity: 2
+      m_RotationOrder: 4
+    path: Armature/Hips/Manuka_tail/Manuka_tail.001
+  m_AnimationClipSettings:
+    m_StopTime: 1.5
+    m_LoopTime: 0
+"#;
+        let clip = parse_humanoid_anim_clip(yaml);
+        assert_eq!(clip.rotation_curves.len(), 1);
+        assert_eq!(clip.rotation_curves[0].path, "Armature/Hips/Ear_L");
+        assert!((clip.rotation_curves[0].xyzw[1].evaluate(0.0) - 0.70710677).abs() < 1e-5);
+
+        assert_eq!(clip.euler_curves.len(), 2);
+        assert_eq!(clip.euler_curves[0].path, "Armature/Hips/Manuka_tail");
+        assert!((clip.euler_curves[0].xyz_deg[0].evaluate(0.0) - (-118.95799)).abs() < 1e-3);
+        assert!((clip.euler_curves[0].xyz_deg[2].evaluate(1.5) - 105.104).abs() < 1e-3);
+        assert_eq!(
+            clip.euler_curves[1].path,
+            "Armature/Hips/Manuka_tail/Manuka_tail.001"
+        );
+        assert!((clip.euler_curves[1].xyz_deg[0].evaluate(1.5) - (-54.832)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_parse_unicode_escaped_blendshape_and_path() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: unicode_afk
+  m_FloatCurves:
+  - serializedVersion: 2
+    curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: 100
+        inSlope: 0
+        outSlope: 0
+    attribute: "blendShape.\u307E\u3070\u305F\u304D"
+    path: Body
+    classID: 137
+  - serializedVersion: 2
+    curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: 50
+        inSlope: 0
+        outSlope: 0
+    attribute: "blendShape.\u25B2"
+    path: "Body"
+    classID: 137
+  m_AnimationClipSettings:
+    m_StopTime: 2.0
+    m_LoopTime: 1
+"#;
+        let clip = parse_humanoid_anim_clip(yaml);
+        assert_eq!(clip.blendshapes.len(), 2);
+        assert_eq!(clip.blendshapes[0].blendshape_name, "まばたき");
+        assert_eq!(clip.blendshapes[0].node_name, "Body");
+        assert!((clip.blendshapes[0].curve.evaluate(0.0) - 100.0).abs() < 1e-4);
+        assert_eq!(clip.blendshapes[1].blendshape_name, "▲");
+        assert!((clip.blendshapes[1].curve.evaluate(0.0) - 50.0).abs() < 1e-4);
     }
 }

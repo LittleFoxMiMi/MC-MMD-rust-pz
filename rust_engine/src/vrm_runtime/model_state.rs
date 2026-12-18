@@ -78,9 +78,17 @@ impl VrmModelRuntimeState {
     pub(crate) fn process_post_ik(&mut self, model: &mut MmdModel, delta_time: f32) {
         self.constraints.process(&mut model.bone_manager);
         if model.is_physics_enabled() {
+            let suppressed: &[usize] = model
+                .vrc_action_runtime
+                .as_ref()
+                .map(|rt| rt.active_animated_bone_indices())
+                .unwrap_or(&[]);
             self.spring_bone.place(model.physics_placement());
-            self.spring_bone.process(&mut model.bone_manager, delta_time);
-        } else { self.spring_bone.reset(); }
+            self.spring_bone
+                .process_with_suppressed(&mut model.bone_manager, delta_time, suppressed);
+        } else {
+            self.spring_bone.reset();
+        }
     }
 
     pub(crate) fn refresh_output(&mut self, model: &mut MmdModel) {

@@ -425,6 +425,8 @@ fn load_unitypackage_from_fbx(
                     &model.bone_manager,
                     &fbx_meta.humanoid_bones,
                     &fbx_node_names,
+                    Some(aug_summary),
+                    basis_rot,
                     super::vrm_skeleton::VIRTUAL_BONE_COUNT,
                     &morph_lookup,
                 );

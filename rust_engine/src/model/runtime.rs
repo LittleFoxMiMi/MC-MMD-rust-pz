@@ -1527,11 +1527,18 @@ impl MmdModel {
         let Some(ref mut fx) = self.vrc_fx_pose else {
             return;
         };
+        let action_driven: &[usize] = self
+            .vrc_action_runtime
+            .as_ref()
+            .map(|rt| rt.active_animated_bone_indices())
+            .unwrap_or(&[]);
         let overrides = fx.overrides();
         for &(bone_idx, rot_opt, scale_opt) in overrides {
             if let Some(bone) = self.bone_manager.get_bone_mut(bone_idx) {
                 if let Some(rot) = rot_opt {
-                    bone.animation_rotate = bone.animation_rotate * rot;
+                    if !action_driven.contains(&bone_idx) {
+                        bone.animation_rotate = bone.animation_rotate * rot;
+                    }
                 }
                 if let Some(scale) = scale_opt {
                     bone.animation_scale *= scale;
