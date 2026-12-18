@@ -114,9 +114,15 @@ pub fn load_unitypackage<P: AsRef<Path>>(
     path: P,
     prefab_selector: Option<&str>,
 ) -> Result<MmdModel> {
+    use super::load_progress;
     let pkg_path = path.as_ref();
+    load_progress::report(10, load_progress::STAGE_SCAN_PACKAGE, "");
     let index = scan_package_index(pkg_path)?;
+    if load_progress::is_cancelled() {
+        return Err(MmdError::UnityPackageParse("模型加载已取消".into()));
+    }
 
+    load_progress::report(230, load_progress::STAGE_PARSE_PREFABS, "");
     let candidates = discover_candidate_prefabs(&index);
     let chosen_prefab = select_prefab(&candidates, prefab_selector)?;
 
@@ -328,19 +334,32 @@ fn load_unitypackage_from_fbx(
         }
     }
 
+    use super::load_progress;
+    if load_progress::is_cancelled() {
+        return Err(MmdError::UnityPackageParse("模型加载已取消".into()));
+    }
+    load_progress::report(360, load_progress::STAGE_EXTRACT_ASSETS, "");
     // Extract ONLY the chosen FBX + external prop/outfit meshes + referenced textures + menu icons
     let cache_dir = prepare_package_cache_dir(pkg_path)?;
     let extracted_paths = extract_needed_assets(pkg_path, index, &needed_binary_guids, &cache_dir)?;
+    if load_progress::is_cancelled() {
+        return Err(MmdError::UnityPackageParse("模型加载已取消".into()));
+    }
 
     let fbx_disk_path = extracted_paths.get(fbx_guid).ok_or_else(|| {
         MmdError::UnityPackageParse(format!("无法从 unitypackage 提取 FBX 资产 ({})", fbx_guid))
     })?;
 
+    load_progress::report(600, load_progress::STAGE_LOAD_MESH, "FBX");
     // Single-pass FBX load with unitypackage resolver callback
     let mut resolved_menu_plan: Option<ParsedVrcMenuPlan> = None;
     let mut resolved_mat_guid_map: HashMap<String, usize> = HashMap::new();
     let mut resolved_aug_summary: Option<FbxSceneSummary> = None;
     let mut model = load_fbx_with_resolver(fbx_disk_path, |summary| {
+        if load_progress::is_cancelled() {
+            return Err(MmdError::UnityPackageParse("模型加载已取消".into()));
+        }
+        load_progress::report(640, load_progress::STAGE_BUILD_MATERIALS, "");
         let (opts, plan, mat_map, aug_summary) = build_fbx_options_from_package(
             summary,
             index,
@@ -356,8 +375,13 @@ fn load_unitypackage_from_fbx(
         resolved_menu_plan = Some(plan);
         resolved_mat_guid_map = mat_map;
         resolved_aug_summary = Some(aug_summary);
+        load_progress::report(780, load_progress::STAGE_LOAD_MESH, "");
         Ok(opts)
     })?;
+    if load_progress::is_cancelled() {
+        return Err(MmdError::UnityPackageParse("模型加载已取消".into()));
+    }
+    load_progress::report(880, load_progress::STAGE_COMPILE_RUNTIME, "VRChat FX / Action");
 
     if let Some(ref plan) = resolved_menu_plan {
         if let Some(ref aug_summary) = resolved_aug_summary {
@@ -437,6 +461,7 @@ fn load_unitypackage_from_fbx(
         model.vrm_metadata = meta_val.to_string();
     }
 
+    load_progress::report(990, load_progress::STAGE_COMPILE_RUNTIME, "");
     log::info!(
         "UnityPackage 加载完成: {} (prefab={}, 顶点:{}, 面:{}, 材质:{}, 纹理:{})",
         model.name,
@@ -455,8 +480,17 @@ fn load_unitypackage_from_fbx(
 // ============================================================================
 
 fn scan_package_index(pkg_path: &Path) -> Result<PackageIndex> {
+    use super::load_progress;
+    let total_bytes = std::fs::metadata(pkg_path).map(|m| m.len()).unwrap_or(0);
     let file = File::open(pkg_path)?;
-    let gz = GzDecoder::new(BufReader::new(file));
+    let tracked = load_progress::ProgressReader::new(
+        file,
+        total_bytes,
+        10,
+        220,
+        load_progress::STAGE_SCAN_PACKAGE,
+    );
+    let gz = GzDecoder::new(BufReader::new(tracked));
     let mut reader = BufReader::new(gz);
     let mut index = PackageIndex::default();
 
@@ -628,11 +662,20 @@ fn extract_needed_assets(
     }
 
     if missing.is_empty() {
+        super::load_progress::report(580, super::load_progress::STAGE_EXTRACT_ASSETS, "");
         return Ok(result);
     }
 
+    let total_bytes = std::fs::metadata(pkg_path).map(|m| m.len()).unwrap_or(0);
     let file = File::open(pkg_path)?;
-    let gz = GzDecoder::new(BufReader::new(file));
+    let tracked = super::load_progress::ProgressReader::new(
+        file,
+        total_bytes,
+        360,
+        580,
+        super::load_progress::STAGE_EXTRACT_ASSETS,
+    );
+    let gz = GzDecoder::new(BufReader::new(tracked));
     let mut reader = BufReader::new(gz);
 
     for_each_tar_entry(&mut reader, |entry_name, _size, entry_reader| {

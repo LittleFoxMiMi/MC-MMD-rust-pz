@@ -1,5 +1,6 @@
 //! MMD 模型运行时管理
 
+pub mod load_progress;
 mod loader;
 mod material;
 mod runtime;

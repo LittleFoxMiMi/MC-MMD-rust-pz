@@ -4083,8 +4083,12 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
         Err(_) => return 0,
     };
 
+    crate::model::load_progress::report(150, crate::model::load_progress::STAGE_LOAD_MESH, "VRM");
     match load_vrm(&filename_str) {
-        Ok(model) => register_model(model),
+        Ok(model) => {
+            crate::model::load_progress::report(980, crate::model::load_progress::STAGE_LOAD_MESH, "VRM");
+            register_model(model)
+        }
         Err(e) => {
             log::error!("Failed to load VRM: {}", e);
             0
@@ -4106,8 +4110,12 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
         Err(_) => return 0,
     };
 
+    crate::model::load_progress::report(150, crate::model::load_progress::STAGE_LOAD_MESH, "FBX");
     match load_fbx(&filename_str) {
-        Ok(model) => register_model(model),
+        Ok(model) => {
+            crate::model::load_progress::report(980, crate::model::load_progress::STAGE_LOAD_MESH, "FBX");
+            register_model(model)
+        }
         Err(e) => {
             log::error!("Failed to load FBX: {}", e);
             0
@@ -4284,4 +4292,43 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
     } else {
         0
     }
+}
+
+/// 开始追踪当前线程的本地主角色模型加载进度
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_BeginLocalModelLoad(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    crate::model::load_progress::begin_local_load();
+}
+
+/// 结束追踪当前线程的本地主角色模型加载进度
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_EndLocalModelLoad(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    crate::model::load_progress::end_local_load();
+}
+
+/// 请求取消正在进行的本地主角色模型加载
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CancelLocalModelLoad(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    crate::model::load_progress::request_cancel();
+}
+
+/// 读取当前本地主角色模型加载进度（格式：`active|permille|stage|detail`）
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetLocalModelLoadProgress(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let snapshot = crate::model::load_progress::snapshot_pipe_string();
+    env.new_string(snapshot)
+        .map(|s| s.into_raw())
+        .unwrap_or(ptr::null_mut())
 }
