@@ -202,6 +202,7 @@ pub struct MmdModel {
     pub toon_materials_json: String,
     pub vrc_menu_json: String,
     pub vrc_fx_pose: Option<super::vrc_avatar_extras::VrcFxPoseRuntime>,
+    pub(crate) vrc_action_runtime: Option<super::vrc_action_anim::VrcActionRuntime>,
     pub(crate) vrm_material_render_states: Vec<i32>,
     pub(crate) vrm_expression_morphs: HashSet<usize>,
     pub vertices: Arc<Vec<RuntimeVertex>>,
@@ -453,6 +454,7 @@ impl MmdModel {
             toon_materials_json: String::new(),
             vrc_menu_json: String::new(),
             vrc_fx_pose: None,
+            vrc_action_runtime: None,
             vrm_material_render_states: Vec::new(),
             vrm_expression_morphs: HashSet::new(),
             model_transform: Mat4::IDENTITY,
@@ -533,6 +535,7 @@ impl MmdModel {
         pose.toon_materials_json = self.toon_materials_json.clone();
         pose.vrc_menu_json = self.vrc_menu_json.clone();
         pose.vrc_fx_pose = self.vrc_fx_pose.clone();
+        pose.vrc_action_runtime = self.vrc_action_runtime.clone();
         pose.vrm_material_render_states = self.vrm_material_render_states.clone();
         pose.vrm_expression_morphs = self.vrm_expression_morphs.clone();
         pose.window_geometry_source = self.window_geometry_source.clone();
@@ -1467,6 +1470,11 @@ impl MmdModel {
     /// 更新 Morph 动画
     pub fn update_morph_animation(&mut self) {
         self.apply_vrc_fx_morph_weights();
+        if let Some(ref rt) = self.vrc_action_runtime {
+            if rt.is_active() {
+                rt.evaluate_morphs(&mut self.morph_manager);
+            }
+        }
         // 先将 update_positions 重置为原始顶点位置（因为 apply_morphs 是累加操作）
         for (i, vertex) in self.vertices.iter().enumerate() {
             if i < self.update_positions.len() {
@@ -1499,6 +1507,20 @@ impl MmdModel {
         if let Some(ref mut fx) = self.vrc_fx_pose {
             fx.set_parameters(updates);
         }
+    }
+
+    /// 触发或停止 VRChat Action Layer 动作序列
+    pub fn set_vrc_action(&mut self, action_id: &str, graceful: bool) {
+        if let Some(ref mut rt) = self.vrc_action_runtime {
+            rt.set_action(action_id, graceful);
+        }
+    }
+
+    /// 查询 VRChat Action Layer 动作是否处于活跃状态（含 Entering/Looping/Exiting）
+    pub fn is_vrc_action_active(&self) -> bool {
+        self.vrc_action_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.is_active())
     }
 
     fn apply_vrc_fx_bone_poses(&mut self) {
@@ -3048,6 +3070,28 @@ impl MmdModel {
                 animation.evaluate(*frame, &mut self.bone_manager, &mut self.morph_manager);
             }
         }
+        let mut vrc_action_active = false;
+        if !pz_replacement {
+            if let Some(mut rt) = self.vrc_action_runtime.take() {
+                if rt.is_active() {
+                    rt.advance(elapsed);
+                    if rt.is_active() {
+                        pz_replacement = true;
+                        vrc_action_active = true;
+                        self.bone_manager.reset_all_transforms();
+                        self.bone_manager.reset_all_ik_enabled();
+                        // Clear any automatic additive VMD morphs (e.g. looping blink VMD) while
+                        // preserving explicit user/VRC menu morphs before overlaying Action facials.
+                        self.morph_manager.reset_all_weights();
+                        for &(index, weight) in &self.pz_manual_morphs {
+                            self.morph_manager.set_morph_weight(index, weight);
+                        }
+                        rt.evaluate_pose(&mut self.bone_manager);
+                    }
+                }
+                self.vrc_action_runtime = Some(rt);
+            }
+        }
         if pz_replacement {
             // Replacement clears PZ's retargeted root, including its fixed
             // left quarter-turn. Restore only that facing, in native space,
@@ -3073,7 +3117,8 @@ impl MmdModel {
 
         // Apply after all VMD layers, before either pre/post-physics IK pass.
         // Additive clips never own IK state; the last replacement does.
-        if self.pz_suppress_leg_ik && !pz_replacement {
+        // Humanoid Muscle actions directly drive leg FK joints, so suppress MMD foot IK while active.
+        if vrc_action_active || (self.pz_suppress_leg_ik && !pz_replacement) {
             for name in ["左足ＩＫ", "右足ＩＫ", "左足IK", "右足IK",
                 "左つま先ＩＫ", "右つま先ＩＫ", "左つま先IK", "右つま先IK"] {
                 self.bone_manager.set_ik_enabled_by_name(name, false);

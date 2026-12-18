@@ -60,6 +60,8 @@ pub(crate) struct ParsedVrcMenuPlan {
     pub keep_inactive_nodes: HashSet<String>,
     /// Runtime VRChat FX / Modular Avatar BlendTree bone-pose graph (for live sliders/puppets/toggles).
     pub fx_pose_graph: VrcFxPoseGraph,
+    /// Action Layer (`type == 4`) & MA `MergeAnimator(layerType == 4)` Humanoid Muscle sequences.
+    pub action_sequences: Vec<super::vrc_action_anim::ActionSequenceDef>,
 }
 
 // ============================================================================
@@ -1314,12 +1316,23 @@ pub(crate) fn parse_vrc_menu_plan(
 
     // Count how many distinct values share each parameter (to detect exclusive "radio" groups)
     let mut param_distinct_values: HashMap<String, HashSet<i32>> = HashMap::new();
+    let mut menu_param_names: HashMap<(String, i32), (String, String, Option<String>)> =
+        HashMap::new();
     for entry in &unified_items {
         if (entry.ctype == 101 || entry.ctype == 102) && !entry.param.is_empty() {
             param_distinct_values
                 .entry(entry.param.clone())
                 .or_default()
                 .insert((entry.val * 100.0).round() as i32);
+            menu_param_names
+                .entry((entry.param.clone(), entry.val.round() as i32))
+                .or_insert_with(|| {
+                    (
+                        entry.name.clone(),
+                        entry.category.clone(),
+                        entry.icon_guid.clone(),
+                    )
+                });
         }
     }
 
@@ -1750,6 +1763,50 @@ pub(crate) fn parse_vrc_menu_plan(
             material_ops: Vec::new(),
         });
     }
+
+    // 5. Extract Action Layer (type == 4) & MA MergeAnimator (layerType == 4) Humanoid Muscle sequences
+    let mut fx_ctrl_guids: Vec<String> = Vec::new();
+    if let Some(ref fg) = fx_ctrl_guid {
+        fx_ctrl_guids.push(fg.clone());
+    }
+    if let Some(ma) = ma_plan {
+        for m in &ma.merged_animators {
+            if m.layer_type == 5 && !m.controller_guid.is_empty() {
+                if !fx_ctrl_guids.contains(&m.controller_guid) {
+                    fx_ctrl_guids.push(m.controller_guid.clone());
+                }
+            }
+        }
+    }
+    let action_sequences = super::vrc_action_anim::extract_action_sequences(
+        prefab_docs_chain,
+        ma_plan,
+        &fx_ctrl_guids,
+        guid_to_text,
+        &menu_param_names,
+    );
+    for seq in &action_sequences {
+        if let Some(ref ig) = seq.icon_guid {
+            plan.icon_guids.insert(ig.clone());
+        }
+        plan.controls.push(RawVrcControl {
+            id: seq.id.clone(),
+            category: seq.category.clone(),
+            name: seq.name.clone(),
+            kind: "action".to_string(),
+            param: "__vrc_action__".to_string(),
+            param_value: 1.0,
+            default_value: 0.0,
+            min_value: 0.0,
+            max_value: 1.0,
+            drives_fx: false,
+            icon_guid: seq.icon_guid.clone(),
+            node_ops: Vec::new(),
+            morph_ops: Vec::new(),
+            material_ops: Vec::new(),
+        });
+    }
+    plan.action_sequences = action_sequences;
 
     plan
 }
@@ -3689,7 +3746,8 @@ pub(crate) fn serialize_vrc_menu_json(
             && active_fx_params
                 .as_ref()
                 .is_some_and(|s| s.contains(&ctrl.param));
-        if !effective_drives_fx
+        if ctrl.kind != "action"
+            && !effective_drives_fx
             && submesh_ops.is_empty()
             && morph_ops.is_empty()
             && material_ops.is_empty()

@@ -4227,6 +4227,45 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
     model.lock().unwrap().set_vrc_parameters(&updates);
 }
 
+/// 触发或停止 VRChat Action Layer 动作序列（空字符串停止；graceful=true 播放退出段，false 立即打断）
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVRChatAction(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    action_id: JString,
+    graceful: jboolean,
+) {
+    let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return;
+    };
+    let id_str = if action_id.is_null() {
+        String::new()
+    } else {
+        env.get_string(&action_id)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    model.lock().unwrap().set_vrc_action(&id_str, graceful != 0);
+}
+
+/// 查询当前模型是否正在播放 VRChat Action Layer 动作（含 Entering/Looping/Exiting）
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsVRChatActionActive(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return 0;
+    };
+    if model.lock().unwrap().is_vrc_action_active() {
+        1
+    } else {
+        0
+    }
+}
+
 /// 查询模型是否为 VRM 格式
 #[no_mangle]
 pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsVrmModel(

@@ -13,6 +13,7 @@ mod unity_ids;
 mod unity_mesh;
 mod unity_yaml;
 mod unitypackage_loader;
+mod vrc_action_anim;
 mod vrc_avatar_extras;
 mod vrm_extensions;
 mod vrm_loader;

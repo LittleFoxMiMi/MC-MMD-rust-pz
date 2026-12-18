@@ -393,6 +393,18 @@ fn load_unitypackage_from_fbx(
                 super::vrm_skeleton::VIRTUAL_BONE_COUNT,
                 basis_rot,
             );
+            if !plan.action_sequences.is_empty() {
+                let fbx_node_names: Vec<String> =
+                    aug_summary.nodes.iter().map(|n| n.name.clone()).collect();
+                model.vrc_action_runtime = super::vrc_action_anim::VrcActionRuntime::compile(
+                    &plan.action_sequences,
+                    &model.bone_manager,
+                    &fbx_meta.humanoid_bones,
+                    &fbx_node_names,
+                    super::vrm_skeleton::VIRTUAL_BONE_COUNT,
+                    &morph_lookup,
+                );
+            }
             if model.vrc_fx_pose.is_some() {
                 model.begin_animation();
                 model.update_morph_animation();
@@ -5094,8 +5106,8 @@ MonoBehaviour:
             println!("Skip: {:?} not found", pkg);
             return;
         }
-        let model = load_unitypackage(pkg, None).expect("load Repi_1.01.unitypackage");
-        println!("Repi materials ({}), morphs ({}), vrc_fx_pose={}:", model.materials.len(), model.morph_manager.morph_count(), model.vrc_fx_pose.is_some());
+        let mut model = load_unitypackage(pkg, None).expect("load Repi_1.01.unitypackage");
+        println!("Repi materials ({}), morphs ({}), vrc_fx_pose={}, vrc_action_runtime={}:", model.materials.len(), model.morph_manager.morph_count(), model.vrc_fx_pose.is_some(), model.vrc_action_runtime.is_some());
         for &idx in &[27usize, 525, 604, 522, 528, 609, 417, 284, 285, 288] {
             if let Some(m) = model.morph_manager.get_morph(idx) {
                 let max_d = m.vertex_offsets.iter().map(|o| o.offset.length()).fold(0.0f32, f32::max);
@@ -5129,6 +5141,73 @@ MonoBehaviour:
                     println!("    raw={}", c);
                 }
             }
+            let actions: Vec<&serde_json::Value> = arr
+                .iter()
+                .filter(|c| c.get("kind").and_then(|v| v.as_str()) == Some("action"))
+                .collect();
+            println!("Repi Action controls ({}):", actions.len());
+            for a in &actions {
+                println!(
+                    "  action id={:?} name={:?} cat={:?}",
+                    a.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    a.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    a.get("category").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+            }
+            assert!(actions.len() >= 2, "Expected at least Standing AFK & Sitting AFK");
+            let first_id = actions[0].get("id").and_then(|v| v.as_str()).unwrap();
+            model.set_vrc_action(first_id, true);
+            assert!(model.is_vrc_action_active());
+            for _ in 0..30 {
+                model.tick_animation_measured(0.1, false, false);
+            }
+            let hips_idx = model.bone_manager.find_bone_by_name("下半身").unwrap();
+            let hips = model.bone_manager.get_bone(hips_idx).unwrap();
+            let l_up_leg = model.bone_manager.find_bone_by_name("左足").and_then(|i| model.bone_manager.get_bone(i)).map(|b| b.position()).unwrap();
+            let l_lo_leg = model.bone_manager.find_bone_by_name("左ひざ").and_then(|i| model.bone_manager.get_bone(i)).map(|b| b.position()).unwrap();
+            let l_foot = model.bone_manager.find_bone_by_name("左足首").and_then(|i| model.bone_manager.get_bone(i)).map(|b| b.position()).unwrap();
+            let head = model.bone_manager.find_bone_by_name("頭").and_then(|i| model.bone_manager.get_bone(i)).map(|b| b.position()).unwrap();
+            let l_arm = model.bone_manager.find_bone_by_name("左腕").and_then(|i| model.bone_manager.get_bone(i)).map(|b| b.initial_position).unwrap();
+            let r_arm = model.bone_manager.find_bone_by_name("右腕").and_then(|i| model.bone_manager.get_bone(i)).map(|b| b.initial_position).unwrap();
+            println!(
+                "  after 3.0s of {}: hips_t={:?} hips_r={:?}",
+                first_id, hips.animation_translate, hips.animation_rotate
+            );
+            println!(
+                "  init l_arm={:?} r_arm={:?} | posed l_up_leg={:?} l_knee={:?} l_foot={:?} head={:?}",
+                l_arm, r_arm, l_up_leg, l_lo_leg, l_foot, head
+            );
+            // After pz_replacement facing (-90 deg Y), model +Z forward maps to world -X.
+            let facing = glam::Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+            let fwd = facing * (l_arm - r_arm).cross(glam::Vec3::Y).normalize();
+            let knee_fwd = (l_lo_leg - l_up_leg).dot(fwd);
+            let calf_down = l_lo_leg.y - l_foot.y;
+            println!("  world_fwd={:?} knee_fwd={:.3} calf_down={:.3}", fwd, knee_fwd, calf_down);
+            assert!(knee_fwd > 2.5, "Expected knee in front of hip during Sitting AFK, got {:.3}", knee_fwd);
+            assert!(calf_down > 2.5, "Expected foot below knee during Sitting AFK, got {:.3}", calf_down);
+            // Advance further into Looping (past 5.25s Enter clip) and verify FX AFK loop keeps eyes closed
+            for _ in 0..40 {
+                model.tick_animation_measured(0.1, false, false);
+            }
+            let blink_w = (0..model.morph_manager.morph_count())
+                .filter_map(|i| {
+                    let m = model.morph_manager.get_morph(i)?;
+                    let ml = m.name.to_ascii_lowercase();
+                    if ml.contains("vrc.blink") || ml.contains("eye_close") {
+                        Some((m.name.clone(), model.morph_manager.get_morph_weight(i)))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            println!("  looping AFK blink/eye_close morphs: {:?}", blink_w);
+            assert!(
+                blink_w.iter().any(|(_, w)| *w > 0.9),
+                "Expected AFK looping phase to keep eyes closed via FX FaceEmote_AFK, got {:?}",
+                blink_w
+            );
+            model.set_vrc_action("", false);
+            assert!(!model.is_vrc_action_active());
         }
     }
 }
