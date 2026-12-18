@@ -263,7 +263,7 @@ pub struct MmdModel {
     is_vrm: bool,
     vrm_runtime_state: Option<Box<VrmModelRuntimeState>>,
     vrm_vmd_rest: Option<Arc<super::vrm_vmd::RestBasis>>,
-    vrm_extensions: Option<Arc<VrmExtensions>>,
+    pub(crate) vrm_extensions: Option<Arc<VrmExtensions>>,
 
     // 模型全局变换
     model_transform: Mat4,

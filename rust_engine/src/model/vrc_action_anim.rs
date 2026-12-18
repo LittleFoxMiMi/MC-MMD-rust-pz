@@ -93,6 +93,14 @@ pub(crate) struct BoneRotationCurve {
     pub xyzw: [FloatCurve; 4],
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ToggleCurve {
+    pub path: String,
+    /// `true` for GameObject `m_IsActive`, `false` for component `m_Enabled`.
+    pub is_game_object_active: bool,
+    pub curve: FloatCurve,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HumanoidAnimClip {
     pub stop_time: f32,
@@ -109,6 +117,8 @@ pub(crate) struct HumanoidAnimClip {
     pub euler_curves: Vec<BoneEulerCurve>,
     /// Non-Humanoid bone local quaternion rotation curves (`m_RotationCurves`)
     pub rotation_curves: Vec<BoneRotationCurve>,
+    /// `m_IsActive` / `m_Enabled` component/GameObject toggle curves (e.g. AFK zero-gravity PhysBones)
+    pub toggle_curves: Vec<ToggleCurve>,
 }
 
 impl HumanoidAnimClip {
@@ -546,6 +556,20 @@ pub(crate) fn parse_humanoid_anim_clip(yaml: &str) -> HumanoidAnimClip {
             "RootQ.w" => {
                 clip.root_q[3] = curve;
                 clip.has_root_q = true;
+            }
+            "m_IsActive" if !path.is_empty() => {
+                clip.toggle_curves.push(ToggleCurve {
+                    path: path.to_string(),
+                    is_game_object_active: true,
+                    curve,
+                });
+            }
+            "m_Enabled" if !path.is_empty() => {
+                clip.toggle_curves.push(ToggleCurve {
+                    path: path.to_string(),
+                    is_game_object_active: false,
+                    curve,
+                });
             }
             _ => {
                 if let Some(bs) = attr.strip_prefix("blendShape.") {
@@ -1927,6 +1951,8 @@ struct CompiledMuscleClip {
     rotation_curves: Vec<(usize, [FloatCurve; 4])>,
     /// Unique `BoneManager` bone indices driven by `euler_curves` or `rotation_curves` in this clip.
     animated_bone_indices: Vec<usize>,
+    /// `m_IsActive` / `m_Enabled` toggle curves evaluated for dynamic PhysBone config switching.
+    toggles: Vec<ToggleCurve>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2365,6 +2391,7 @@ impl VrcActionRuntime {
                 euler_curves,
                 rotation_curves,
                 animated_bone_indices,
+                toggles: clip.toggle_curves.clone(),
             }
         };
 
@@ -2408,6 +2435,21 @@ impl VrcActionRuntime {
         self.current_body_and_face()
             .map(|(clip, _, _)| clip.animated_bone_indices.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Evaluate active `m_IsActive` / `m_Enabled` toggle curves at the current Action clip time.
+    /// Pushes `(unity_path, is_game_object_active, enabled)` entries into `out`.
+    pub fn evaluate_toggles<'a>(&'a self, out: &mut Vec<(&'a str, bool, bool)>) {
+        let Some((clip, _, time)) = self.current_body_and_face() else {
+            return;
+        };
+        for tc in &clip.toggles {
+            out.push((
+                tc.path.as_str(),
+                tc.is_game_object_active,
+                tc.curve.evaluate(time) > 0.5,
+            ));
+        }
     }
 
     /// Trigger an action by ID, or stop it when `action_id` is empty.
@@ -3045,5 +3087,68 @@ AnimationClip:
         assert!((clip.blendshapes[0].curve.evaluate(0.0) - 100.0).abs() < 1e-4);
         assert_eq!(clip.blendshapes[1].blendshape_name, "▲");
         assert!((clip.blendshapes[1].curve.evaluate(0.0) - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_parse_is_active_and_enabled_toggle_curves() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: riru_afk_toggles
+  m_FloatCurves:
+  - serializedVersion: 2
+    curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: 0
+        inSlope: 0
+        outSlope: 0
+    attribute: m_Enabled
+    path: Armature/Hips/RIRU_Tail_Root
+    classID: 114
+  - serializedVersion: 2
+    curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: 1
+        inSlope: 0
+        outSlope: 0
+    attribute: m_IsActive
+    path: Armature/RIRU_AFKPB/Tail_PB
+    classID: 1
+  - serializedVersion: 2
+    curve:
+      serializedVersion: 2
+      m_Curve:
+      - serializedVersion: 3
+        time: 0
+        value: 1
+        inSlope: 0
+        outSlope: 0
+    attribute: m_Enabled
+    path: Armature/RIRU_AFKPB/Tail_PB
+    classID: 114
+  m_AnimationClipSettings:
+    m_StopTime: 8.0
+    m_LoopTime: 1
+"#;
+        let clip = parse_humanoid_anim_clip(yaml);
+        assert_eq!(clip.toggle_curves.len(), 3);
+        assert_eq!(clip.toggle_curves[0].path, "Armature/Hips/RIRU_Tail_Root");
+        assert!(!clip.toggle_curves[0].is_game_object_active);
+        assert!((clip.toggle_curves[0].curve.evaluate(0.0) - 0.0).abs() < 1e-4);
+
+        assert_eq!(clip.toggle_curves[1].path, "Armature/RIRU_AFKPB/Tail_PB");
+        assert!(clip.toggle_curves[1].is_game_object_active);
+        assert!((clip.toggle_curves[1].curve.evaluate(0.0) - 1.0).abs() < 1e-4);
+
+        assert_eq!(clip.toggle_curves[2].path, "Armature/RIRU_AFKPB/Tail_PB");
+        assert!(!clip.toggle_curves[2].is_game_object_active);
+        assert!((clip.toggle_curves[2].curve.evaluate(0.0) - 1.0).abs() < 1e-4);
     }
 }

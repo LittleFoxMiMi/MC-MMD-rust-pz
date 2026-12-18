@@ -1,5 +1,7 @@
 //! Spring-bone runtime adapted from UniVRM's spring-bone logic (MIT).
 
+use std::collections::HashMap;
+
 use glam::{Mat4, Quat, Vec3};
 
 use crate::model::{
@@ -57,7 +59,6 @@ struct SpringJointRuntime {
     rest_length: f32,
     init_local_rotation: Quat,
     target_local_rotation: Quat,
-    last_written_local_rotation: Option<Quat>,
     hit_radius: f32,
     stiffness: f32,
     gravity_power: f32,
@@ -73,6 +74,10 @@ struct SpringJointRuntime {
 struct SpringChainRuntime {
     joints: Vec<SpringJointRuntime>,
     collider_indices: Vec<usize>,
+    owner_path: Option<String>,
+    default_go_active: bool,
+    default_component_enabled: bool,
+    was_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +93,11 @@ pub struct SpringBoneRuntime {
     pending_reset: bool,
     placement: Option<Mat4>,
     terminal_tail: bool,
+    /// Last local rotation written by ANY spring chain per bone index, so when
+    /// one PhysBone chain is disabled and another driving the same bone is
+    /// enabled (e.g. AFK zero-gravity swap), the incoming chain does not mistake
+    /// the previous chain's physics output for an animated target pose.
+    last_written_local_rotations: HashMap<usize, Quat>,
 }
 
 impl SpringBoneRuntime {
@@ -115,7 +125,15 @@ impl SpringBoneRuntime {
             .filter_map(|spring| resolve_chain(spring, &spring_meta, &colliders, bones))
             .collect();
 
-        Self { chains, colliders, source, pending_reset:true, placement:None, terminal_tail:false }
+        Self {
+            chains,
+            colliders,
+            source,
+            pending_reset: true,
+            placement: None,
+            terminal_tail: false,
+            last_written_local_rotations: HashMap::new(),
+        }
     }
 
     pub fn reset(&mut self) { self.pending_reset=true; self.placement=None; }
@@ -147,13 +165,23 @@ impl SpringBoneRuntime {
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn process(&mut self, bones: &mut BoneManager, delta_time: f32) {
-        self.process_with_suppressed(bones, delta_time, &[]);
+        self.process_with_action_state(bones, delta_time, &[], &[]);
     }
+    #[allow(dead_code)]
     pub fn process_with_suppressed(
         &mut self,
         bones: &mut BoneManager,
         delta_time: f32,
         suppressed_bones: &[usize],
+    ) {
+        self.process_with_action_state(bones, delta_time, suppressed_bones, &[]);
+    }
+    pub fn process_with_action_state(
+        &mut self,
+        bones: &mut BoneManager,
+        delta_time: f32,
+        suppressed_bones: &[usize],
+        toggles: &[(&str, bool, bool)],
     ) {
         if self.pending_reset {
             let placement=self.placement; let terminal_tail=self.terminal_tail;
@@ -168,14 +196,29 @@ impl SpringBoneRuntime {
         if !delta_time.is_finite() || delta_time<=0. { return; }
         let total=delta_time.min(0.1);
         let steps=(total*60.).ceil().max(1.) as usize;
-        for _ in 0..steps { self.step(bones,total/steps as f32, suppressed_bones); }
+        for _ in 0..steps { self.step(bones,total/steps as f32, suppressed_bones, toggles); }
     }
-    fn step(&mut self, bones: &mut BoneManager, delta_time: f32, suppressed_bones: &[usize]) {
+    fn step(
+        &mut self,
+        bones: &mut BoneManager,
+        delta_time: f32,
+        suppressed_bones: &[usize],
+        toggles: &[(&str, bool, bool)],
+    ) {
         if self.chains.is_empty() || delta_time <= 0.0 {
             return;
         }
 
         for chain in &mut self.chains {
+            let enabled = is_chain_enabled(chain, toggles);
+            if !enabled {
+                chain.was_enabled = false;
+                continue;
+            }
+            if !chain.was_enabled {
+                resync_chain_to_live_bones(chain, bones);
+                chain.was_enabled = true;
+            }
             for joint in &mut chain.joints {
                 let Some(transform) = bones.get_bone(joint.bone_index) else {
                     continue;
@@ -218,11 +261,12 @@ impl SpringBoneRuntime {
                 }
                 if local_rot_raw.is_finite() && local_rot_raw.length_squared() > 1e-6 {
                     let norm_local = local_rot_raw.normalize();
-                    let is_own_prev_write = joint
-                        .last_written_local_rotation
-                        .map(|prev| norm_local.dot(prev).abs() > 0.9999)
+                    let is_spring_prev_write = self
+                        .last_written_local_rotations
+                        .get(&joint.bone_index)
+                        .map(|prev| norm_local.dot(*prev).abs() > 0.9999)
                         .unwrap_or(false);
-                    if !is_own_prev_write {
+                    if !is_spring_prev_write {
                         joint.target_local_rotation = norm_local;
                     }
                 } else {
@@ -239,7 +283,7 @@ impl SpringBoneRuntime {
                         (parent_rotation * target_local_rot * joint.bone_axis).normalize_or_zero();
                     let animated_tail = bone_position + rest_dir * effective_rest_length;
                     joint.prev_bone_pos = bone_position;
-                    joint.last_written_local_rotation = None;
+                    self.last_written_local_rotations.remove(&joint.bone_index);
                     joint.state =
                         TailState::new(joint.state.space, animated_tail, animated_tail, bones);
                     continue;
@@ -326,11 +370,12 @@ impl SpringBoneRuntime {
                     Mat4::from_scale_rotation_translation(world_scale, world_rotation, bone_position),
                 );
                 let written_local = (parent_rotation.inverse() * world_rotation).normalize();
-                joint.last_written_local_rotation = if written_local.is_finite() {
-                    Some(written_local)
+                if written_local.is_finite() {
+                    self.last_written_local_rotations
+                        .insert(joint.bone_index, written_local);
                 } else {
-                    None
-                };
+                    self.last_written_local_rotations.remove(&joint.bone_index);
+                }
                 joint.state.advance(current_tail, next_tail, bones);
             }
         }
@@ -380,10 +425,73 @@ fn resolve_chain(
     if joints.is_empty() {
         None
     } else {
+        let default_enabled = spring.default_go_active && spring.default_component_enabled;
         Some(SpringChainRuntime {
             joints,
             collider_indices,
+            owner_path: spring.owner_path,
+            default_go_active: spring.default_go_active,
+            default_component_enabled: spring.default_component_enabled,
+            was_enabled: default_enabled,
         })
+    }
+}
+
+fn is_chain_enabled(chain: &SpringChainRuntime, toggles: &[(&str, bool, bool)]) -> bool {
+    let mut go_active = chain.default_go_active;
+    let mut comp_enabled = chain.default_component_enabled;
+    if !toggles.is_empty() {
+        if let Some(ref path) = chain.owner_path {
+            let mut any_go_off = false;
+            let mut any_go_on = false;
+            for &(t_path, is_go_active, val) in toggles {
+                let exact = path.eq_ignore_ascii_case(t_path);
+                let ancestor = !exact
+                    && is_go_active
+                    && path.len() > t_path.len()
+                    && path.as_bytes()[t_path.len()] == b'/'
+                    && path[..t_path.len()].eq_ignore_ascii_case(t_path);
+                if is_go_active && (exact || ancestor) {
+                    if val {
+                        any_go_on = true;
+                    } else {
+                        any_go_off = true;
+                    }
+                } else if !is_go_active && exact {
+                    comp_enabled = val;
+                }
+            }
+            if any_go_off {
+                go_active = false;
+            } else if any_go_on {
+                go_active = true;
+            }
+        }
+    }
+    go_active && comp_enabled
+}
+
+fn resync_chain_to_live_bones(chain: &mut SpringChainRuntime, bones: &BoneManager) {
+    for joint in &mut chain.joints {
+        let Some(transform) = bones.get_bone(joint.bone_index) else {
+            continue;
+        };
+        let bone_position = transform.position();
+        let (scale, world_rot, _) = transform.global_transform().to_scale_rotation_translation();
+        let scale_factor = if scale.is_finite() {
+            (scale.x.abs() + scale.y.abs() + scale.z.abs()) / 3.0
+        } else {
+            1.0
+        };
+        let effective_rest_length = (joint.rest_length * scale_factor).max(1e-5);
+        let dir = if world_rot.is_finite() {
+            (world_rot.normalize() * joint.bone_axis).normalize_or_zero()
+        } else {
+            joint.bone_axis
+        };
+        let cur_tail = bone_position + dir * effective_rest_length;
+        joint.prev_bone_pos = bone_position;
+        joint.state = TailState::new(joint.state.space, cur_tail, cur_tail, bones);
     }
 }
 
@@ -421,7 +529,6 @@ fn resolve_joint(
         rest_length,
         init_local_rotation,
         target_local_rotation: init_local_rotation,
-        last_written_local_rotation: None,
         hit_radius: joint.hit_radius,
         stiffness: joint.stiffness,
         gravity_power: joint.gravity_power,
@@ -656,6 +763,9 @@ mod tests {
                 ],
                 collider_groups: vec![0],
                 center: Some(1),
+                owner_path: None,
+                default_go_active: true,
+                default_component_enabled: true,
             }],
             colliders: vec![SpringBoneCollider {
                 node: 0,
@@ -693,6 +803,9 @@ mod tests {
                 }],
                 collider_groups: Vec::new(),
                 center: None,
+                owner_path: None,
+                default_go_active: true,
+                default_component_enabled: true,
             }],
             colliders: Vec::new(),
             collider_groups: Vec::new(),
@@ -731,6 +844,9 @@ mod tests {
                 }],
                 collider_groups: Vec::new(),
                 center: None,
+                owner_path: None,
+                default_go_active: true,
+                default_component_enabled: true,
             }],
             colliders: Vec::new(),
             collider_groups: Vec::new(),
@@ -760,5 +876,97 @@ mod tests {
         let ang_free = dir_free.dot(Vec3::Y).clamp(-1.0, 1.0).acos();
         assert!(ang_imm < 1e-3, "immobile=1.0 should not deflect on walk, got {}", ang_imm);
         assert!(ang_free > 0.1, "immobile=0.0 should deflect on walk, got {}", ang_free);
+    }
+
+    #[test]
+    fn dynamic_action_toggles_should_switch_gravity_config_cleanly() {
+        let mut bones = build_chain_bones();
+        let runtime_data = SpringBoneData {
+            springs: vec![
+                // Normal gravity chain (active by default)
+                SpringBoneSpring {
+                    joints: vec![SpringBoneJoint {
+                        node: 1,
+                        hit_radius: 0.0,
+                        stiffness: 0.2,
+                        gravity_power: 50.0,
+                        gravity_dir: [1.0, 0.0, 0.0],
+                        drag_force: 0.2,
+                        max_angle_rad: None,
+                        immobile: 0.0,
+                    }],
+                    collider_groups: Vec::new(),
+                    center: None,
+                    owner_path: Some("Armature/Hips/Tail_Root".to_string()),
+                    default_go_active: true,
+                    default_component_enabled: true,
+                },
+                // Zero-gravity AFK chain (disabled by default, same bone)
+                SpringBoneSpring {
+                    joints: vec![SpringBoneJoint {
+                        node: 1,
+                        hit_radius: 0.0,
+                        stiffness: 15.0,
+                        gravity_power: 0.0,
+                        gravity_dir: [0.0, -1.0, 0.0],
+                        drag_force: 0.4,
+                        max_angle_rad: None,
+                        immobile: 0.0,
+                    }],
+                    collider_groups: Vec::new(),
+                    center: None,
+                    owner_path: Some("Armature/RIRU_AFKPB/Tail_PB".to_string()),
+                    default_go_active: false,
+                    default_component_enabled: false,
+                },
+            ],
+            colliders: Vec::new(),
+            collider_groups: Vec::new(),
+        };
+
+        let mut runtime = SpringBoneRuntime::new(runtime_data, &bones);
+
+        // Phase 1: Normal state (no toggles) -> gravity pulls chain toward +X
+        for _ in 0..30 {
+            runtime.process_with_action_state(&mut bones, 1.0 / 60.0, &[], &[]);
+        }
+        let dir_normal = (bones.get_bone(2).unwrap().position()
+            - bones.get_bone(1).unwrap().position())
+        .normalize();
+        assert!(
+            dir_normal.x > 0.5,
+            "normal gravity chain should deflect toward +X, got {:?}",
+            dir_normal
+        );
+
+        // Phase 2: Action animation disables normal chain and enables AFK zero-gravity chain
+        let afk_toggles = [
+            ("Armature/Hips/Tail_Root", false, false),
+            ("Armature/RIRU_AFKPB/Tail_PB", true, true),
+            ("Armature/RIRU_AFKPB/Tail_PB", false, true),
+        ];
+        for _ in 0..60 {
+            runtime.process_with_action_state(&mut bones, 1.0 / 60.0, &[], &afk_toggles);
+        }
+        let dir_afk = (bones.get_bone(2).unwrap().position()
+            - bones.get_bone(1).unwrap().position())
+        .normalize();
+        assert!(
+            dir_afk.y > 0.9,
+            "AFK zero-gravity chain should return bone toward rest +Y, got {:?}",
+            dir_afk
+        );
+
+        // Phase 3: Ancestor m_IsActive=false should also disable an active chain
+        let ancestor_off = [("Armature/Hips", true, false)];
+        let prev_dir = dir_afk;
+        runtime.process_with_action_state(&mut bones, 1.0 / 60.0, &[], &ancestor_off);
+        let dir_after_ancestor_off = (bones.get_bone(2).unwrap().position()
+            - bones.get_bone(1).unwrap().position())
+        .normalize();
+        assert!(
+            (dir_after_ancestor_off - prev_dir).length() < 1e-4,
+            "ancestor m_IsActive=false should disable child PhysBone chain"
+        );
     }
 }

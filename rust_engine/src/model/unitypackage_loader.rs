@@ -5255,4 +5255,71 @@ MonoBehaviour:
             assert!(!model.is_vrc_action_active());
         }
     }
+
+    #[test]
+    #[ignore]
+    fn probe_local_riru_afk_physbone_toggles() {
+        let path = std::path::Path::new(
+            r"C:\Users\LittleFoxTail\Zomboid\PZ_MMD\MMD_Model\RIRU_v1.01\RIRU_v1.01.unitypackage",
+        );
+        if !path.exists() {
+            println!("RIRU package not found, skipping");
+            return;
+        }
+        let mut model = load_unitypackage(path, None).expect("load RIRU");
+        let spring_data = &model.vrm_extensions.as_ref().expect("vrm_extensions").spring_bones;
+        let mut saw_normal_skirt = false;
+        let mut saw_normal_tail = false;
+        let mut saw_afk_skirt = false;
+        let mut saw_afk_tail = false;
+        for (idx, s) in spring_data.springs.iter().enumerate() {
+            let p = s.owner_path.as_deref().unwrap_or("<none>");
+            let g0 = s.joints.first().map(|j| j.gravity_power).unwrap_or(0.0);
+            if p.contains("Skirt") || p.contains("Dress") || p.contains("Tail") || p.contains("AFKPB") {
+                println!(
+                    "  spring[{}]: owner_path={:?} def_go={} def_comp={} joints={} g={:.3}",
+                    idx, p, s.default_go_active, s.default_component_enabled, s.joints.len(), g0
+                );
+            }
+            if p == "Armature/Hips/Gleipnir_Sailor_Dress_Root" && s.default_go_active && s.default_component_enabled {
+                saw_normal_skirt = true;
+            }
+            if p == "Armature/Hips/RIRU_Tail_Root" && s.default_go_active && s.default_component_enabled {
+                saw_normal_tail = true;
+            }
+            if p == "Armature/RIRU_AFKPB/Skirt_PB" && !s.default_go_active && !s.default_component_enabled && g0.abs() < 1e-4 {
+                saw_afk_skirt = true;
+            }
+            if p == "Armature/RIRU_AFKPB/Tail_PB" && !s.default_go_active && !s.default_component_enabled && g0.abs() < 1e-4 {
+                saw_afk_tail = true;
+            }
+        }
+        assert!(saw_normal_skirt, "Missing normal Gleipnir_Sailor_Dress_Root PhysBone");
+        assert!(saw_normal_tail, "Missing normal RIRU_Tail_Root PhysBone");
+        assert!(saw_afk_skirt, "Missing zero-gravity AFK Skirt_PB PhysBone");
+        assert!(saw_afk_tail, "Missing zero-gravity AFK Tail_PB PhysBone");
+
+        let menu_val: serde_json::Value = serde_json::from_str(&model.vrc_menu_json).unwrap();
+        let arr = menu_val.get("controls").and_then(|v| v.as_array()).expect("controls");
+        let afk_id = arr
+            .iter()
+            .find(|c| c.get("kind").and_then(|v| v.as_str()) == Some("action"))
+            .and_then(|c| c.get("id").and_then(|v| v.as_str()))
+            .expect("RIRU AFK action")
+            .to_string();
+        model.set_vrc_action(&afk_id, true);
+        for _ in 0..20 {
+            model.tick_animation_measured(0.05, false, false);
+        }
+        let mut toggles = Vec::new();
+        model.vrc_action_runtime.as_ref().unwrap().evaluate_toggles(&mut toggles);
+        println!("  AFK runtime toggles ({}): {:?}", toggles.len(), toggles);
+        assert!(toggles.iter().any(|&(p, is_go, v)| p == "Armature/Hips/Gleipnir_Sailor_Dress_Root" && !is_go && !v));
+        assert!(toggles.iter().any(|&(p, is_go, v)| p == "Armature/Hips/RIRU_Tail_Root" && !is_go && !v));
+        assert!(toggles.iter().any(|&(p, is_go, v)| p == "Armature/RIRU_AFKPB/Skirt_PB" && is_go && v));
+        assert!(toggles.iter().any(|&(p, is_go, v)| p == "Armature/RIRU_AFKPB/Skirt_PB" && !is_go && v));
+        assert!(toggles.iter().any(|&(p, is_go, v)| p == "Armature/RIRU_AFKPB/Tail_PB" && is_go && v));
+        assert!(toggles.iter().any(|&(p, is_go, v)| p == "Armature/RIRU_AFKPB/Tail_PB" && !is_go && v));
+        model.set_vrc_action("", false);
+    }
 }

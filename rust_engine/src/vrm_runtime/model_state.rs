@@ -83,9 +83,17 @@ impl VrmModelRuntimeState {
                 .as_ref()
                 .map(|rt| rt.active_animated_bone_indices())
                 .unwrap_or(&[]);
+            let mut toggles: Vec<(&str, bool, bool)> = Vec::new();
+            if let Some(rt) = model.vrc_action_runtime.as_ref() {
+                rt.evaluate_toggles(&mut toggles);
+            }
             self.spring_bone.place(model.physics_placement());
-            self.spring_bone
-                .process_with_suppressed(&mut model.bone_manager, delta_time, suppressed);
+            self.spring_bone.process_with_action_state(
+                &mut model.bone_manager,
+                delta_time,
+                suppressed,
+                &toggles,
+            );
         } else {
             self.spring_bone.reset();
         }

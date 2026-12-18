@@ -277,6 +277,13 @@ pub struct SpringBoneSpring {
     pub joints: Vec<SpringBoneJoint>,
     pub collider_groups: Vec<usize>,
     pub center: Option<usize>,
+    /// Optional Unity hierarchy path of the owning GameObject (e.g. `"Armature/RIRU_AFKPB/Skirt_PB"`),
+    /// enabling dynamic `m_IsActive` / `m_Enabled` PhysBone config switching during Action animations.
+    pub owner_path: Option<String>,
+    /// Whether the owning GameObject hierarchy is active by default in the prefab.
+    pub default_go_active: bool,
+    /// Whether the PhysBone component itself is enabled by default (`m_Enabled`).
+    pub default_component_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -824,6 +831,9 @@ fn parse_spring_bones_0x(vrm: &Value, json_root: &gltf_json::Root) -> SpringBone
                     joints,
                     collider_groups: collider_groups.clone(),
                     center,
+                    owner_path: None,
+                    default_go_active: true,
+                    default_component_enabled: true,
                 });
             }
         }
@@ -938,6 +948,9 @@ fn parse_spring_bones_1_0(others: &Map<String, Value>) -> SpringBoneData {
                     joints,
                     collider_groups,
                     center,
+                    owner_path: None,
+                    default_go_active: true,
+                    default_component_enabled: true,
                 });
             }
         }

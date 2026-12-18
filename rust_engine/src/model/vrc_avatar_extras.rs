@@ -468,6 +468,79 @@ pub(crate) fn build_vrc_physics_and_constraints_with_ext(
         true
     };
 
+    // Resolve a GameObject fileID to its Unity animation-relative hierarchy path
+    // (e.g. "Armature/Hips/Gleipnir_Sailor_Dress_Root" or "Armature/RIRU_AFKPB/Skirt_PB").
+    let fbx_node_rel_path = |fbx_idx: usize| -> Vec<String> {
+        let mut segs: Vec<String> = Vec::new();
+        let mut cur = Some(fbx_idx);
+        let mut guard = 0usize;
+        while let Some(ci) = cur {
+            let node = &summary.nodes[ci];
+            if node.is_root {
+                break;
+            }
+            segs.push(node.name.clone());
+            cur = node.parent;
+            guard += 1;
+            if guard > summary.nodes.len() + 2 {
+                break;
+            }
+        }
+        segs.reverse();
+        if fold_single_top && segs.len() > 1 {
+            segs.remove(0);
+        }
+        segs
+    };
+
+    let resolve_owner_path = |owner_go: i64| -> Option<String> {
+        if owner_go == 0 {
+            return None;
+        }
+        if let Some(&fbx_idx) = local_fid_to_fbx_idx.get(&owner_go) {
+            let segs = fbx_node_rel_path(fbx_idx);
+            return if segs.is_empty() { None } else { Some(segs.join("/")) };
+        }
+        let mut tail_segs: Vec<String> = Vec::new();
+        let mut cur_tr = *go_to_tr.get(&owner_go)?;
+        let mut anchor_fbx: Option<usize> = None;
+        for _ in 0..32 {
+            if let Some(&fbx_idx) = local_fid_to_fbx_idx.get(&cur_tr) {
+                anchor_fbx = Some(fbx_idx);
+                break;
+            }
+            if let Some(&gid) = tr_to_go.get(&cur_tr) {
+                if let Some(&fbx_idx) = local_fid_to_fbx_idx.get(&gid) {
+                    anchor_fbx = Some(fbx_idx);
+                    break;
+                }
+                if let Some(name) = go_name.get(&gid) {
+                    tail_segs.push(name.clone());
+                }
+            }
+            let Some(&parent_tr) = tr_father.get(&cur_tr) else {
+                break;
+            };
+            cur_tr = parent_tr;
+        }
+        tail_segs.reverse();
+        let mut full_segs = if let Some(fbx_idx) = anchor_fbx {
+            fbx_node_rel_path(fbx_idx)
+        } else {
+            // Reached prefab root without hitting an FBX stub: drop the avatar root container name.
+            if tail_segs.len() > 1 {
+                tail_segs.remove(0);
+            }
+            Vec::new()
+        };
+        full_segs.extend(tail_segs);
+        if full_segs.is_empty() {
+            None
+        } else {
+            Some(full_segs.join("/"))
+        }
+    };
+
     // 1. Convert VRCPhysBoneColliders
     let mut colliders: Vec<SpringBoneCollider> = Vec::new();
     let mut collider_fid_to_idx: HashMap<i64, usize> = HashMap::new();
@@ -570,16 +643,18 @@ pub(crate) fn build_vrc_physics_and_constraints_with_ext(
     let mut collider_groups: Vec<SpringBoneColliderGroup> = Vec::new();
 
     for doc in physbone_docs {
-        if doc.body.get_bool("m_Enabled") == Some(false) {
-            continue;
-        }
+        let comp_enabled = doc.body.get_bool("m_Enabled").unwrap_or(true);
         let owner_go = doc
             .body
             .get("m_GameObject")
             .and_then(YamlValue::as_unity_ref)
             .map(|r| r.file_id)
             .unwrap_or(0);
-        if !is_go_hierarchy_active(owner_go) {
+        let go_active_default = is_go_hierarchy_active(owner_go);
+        let owner_path = resolve_owner_path(owner_go);
+        // Keep initially disabled/inactive PhysBones when they have a resolvable hierarchy path
+        // so Action animations (`m_IsActive` / `m_Enabled`, e.g. AFK zero-gravity Skirt_PB) can activate them.
+        if !(comp_enabled && go_active_default) && owner_path.is_none() {
             continue;
         }
         let immobile_type = doc.body.get_i64("immobileType").unwrap_or(0); // 0=AllMotion, 1=World
@@ -819,6 +894,9 @@ pub(crate) fn build_vrc_physics_and_constraints_with_ext(
                 joints,
                 collider_groups: collider_group_indices.clone(),
                 center: None,
+                owner_path: owner_path.clone(),
+                default_go_active: go_active_default,
+                default_component_enabled: comp_enabled,
             });
         }
     }
