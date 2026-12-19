@@ -1605,6 +1605,13 @@ impl MmdModel {
         }
     }
 
+    /// 锁定 VRChat Action Layer 动作的指定阶段与时间点（用于假人模特时间轴拖动/定格/循环/烘焙）
+    pub fn set_vrc_action_stage_time(&mut self, action_id: &str, stage: &str, time_sec: f32) {
+        if let Some(ref mut rt) = self.vrc_action_runtime {
+            rt.set_action_stage_time(action_id, stage, time_sec);
+        }
+    }
+
     /// 查询 VRChat Action Layer 动作是否处于活跃状态（含 Entering/Looping/Exiting）
     pub fn is_vrc_action_active(&self) -> bool {
         self.vrc_action_runtime

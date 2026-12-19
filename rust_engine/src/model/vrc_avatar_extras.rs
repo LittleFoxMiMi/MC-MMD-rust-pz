@@ -3847,6 +3847,33 @@ pub(crate) fn serialize_vrc_menu_json(
             })
             .unwrap_or_default();
 
+        let mut action_stages = Vec::new();
+        if ctrl.kind == "action" {
+            if let Some(seq) = plan.action_sequences.iter().find(|s| s.id == ctrl.id) {
+                if let Some(ref c) = seq.enter_clip {
+                    action_stages.push(json!({
+                        "stage": "enter",
+                        "duration": c.stop_time.max(0.01),
+                        "loop": c.loop_time,
+                    }));
+                }
+                if let Some(ref c) = seq.loop_clip {
+                    action_stages.push(json!({
+                        "stage": "loop",
+                        "duration": c.stop_time.max(0.01),
+                        "loop": true,
+                    }));
+                }
+                if let Some(ref c) = seq.exit_clip {
+                    action_stages.push(json!({
+                        "stage": "exit",
+                        "duration": c.stop_time.max(0.01),
+                        "loop": c.loop_time,
+                    }));
+                }
+            }
+        }
+
         serialized_controls.push(json!({
             "id": ctrl.id,
             "category": ctrl.category,
@@ -3862,6 +3889,7 @@ pub(crate) fn serialize_vrc_menu_json(
             "submeshOps": submesh_ops,
             "morphOps": morph_ops,
             "materialOps": material_ops,
+            "actionStages": action_stages,
         }));
     }
 

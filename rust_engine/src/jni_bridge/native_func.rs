@@ -4475,6 +4475,39 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
     model.lock().unwrap().set_vrc_action(&id_str, graceful != 0);
 }
 
+/// 锁定 VRChat Action Layer 动作的指定阶段与时间戳（秒），供假人模特时间轴拖动/定格/循环/烘焙使用
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_SetVRChatActionStageTime(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    action_id: JString,
+    stage: JString,
+    time_sec: jfloat,
+) {
+    let Some(model) = MODELS.read().unwrap().get(&handle).cloned() else {
+        return;
+    };
+    let id_str = if action_id.is_null() {
+        String::new()
+    } else {
+        env.get_string(&action_id)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let stage_str = if stage.is_null() {
+        String::new()
+    } else {
+        env.get_string(&stage)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    model
+        .lock()
+        .unwrap()
+        .set_vrc_action_stage_time(&id_str, &stage_str, time_sec);
+}
+
 /// 查询当前模型是否正在播放 VRChat Action Layer 动作（含 Entering/Looping/Exiting）
 #[no_mangle]
 pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_IsVRChatActionActive(

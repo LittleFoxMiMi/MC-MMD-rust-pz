@@ -1983,12 +1983,32 @@ struct CompiledHumanBone {
     self_calib: Quat,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionStageKind {
+    Enter,
+    Loop,
+    Exit,
+}
+
+impl ActionStageKind {
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "enter" => Some(Self::Enter),
+            "loop" => Some(Self::Loop),
+            "exit" => Some(Self::Exit),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ActionPhase {
     Idle,
     Entering { seq_idx: usize, time: f32 },
     Looping { seq_idx: usize, time: f32 },
     Exiting { seq_idx: usize, time: f32 },
+    /// Deterministic single-stage timestamp pose (for figurine Studio scrubbing/freezing/looping/baking).
+    Pinned { seq_idx: usize, stage: ActionStageKind, time: f32 },
 }
 
 #[derive(Clone, Debug)]
@@ -2469,6 +2489,9 @@ impl VrcActionRuntime {
                     }
                 }
                 ActionPhase::Exiting { .. } | ActionPhase::Idle => {}
+                ActionPhase::Pinned { .. } => {
+                    self.phase = ActionPhase::Idle;
+                }
             }
             return;
         }
@@ -2489,11 +2512,56 @@ impl VrcActionRuntime {
         }
     }
 
+    /// Pin a specific action stage (`"enter"` / `"loop"` / `"exit"`) at an exact timestamp in seconds.
+    /// Used by figurine Studio timeline scrubbing, freeze, loop, and physics baking without clock drift.
+    pub fn set_action_stage_time(&mut self, action_id: &str, stage: &str, time_sec: f32) {
+        if action_id.is_empty() {
+            self.phase = ActionPhase::Idle;
+            return;
+        }
+        let Some(&seq_idx) = self.id_to_index.get(action_id) else {
+            self.phase = ActionPhase::Idle;
+            return;
+        };
+        let seq = &self.sequences[seq_idx];
+        let requested = ActionStageKind::from_str(stage);
+        let chosen = match requested {
+            Some(ActionStageKind::Enter) if seq.enter.is_some() => Some((ActionStageKind::Enter, seq.enter.as_ref().unwrap())),
+            Some(ActionStageKind::Loop) if seq.loop_clip.is_some() => Some((ActionStageKind::Loop, seq.loop_clip.as_ref().unwrap())),
+            Some(ActionStageKind::Exit) if seq.exit.is_some() => Some((ActionStageKind::Exit, seq.exit.as_ref().unwrap())),
+            _ => {
+                if let Some(c) = seq.enter.as_ref() {
+                    Some((ActionStageKind::Enter, c))
+                } else if let Some(c) = seq.loop_clip.as_ref() {
+                    Some((ActionStageKind::Loop, c))
+                } else if let Some(c) = seq.exit.as_ref() {
+                    Some((ActionStageKind::Exit, c))
+                } else {
+                    None
+                }
+            }
+        };
+        let Some((chosen_stage, clip)) = chosen else {
+            self.phase = ActionPhase::Idle;
+            return;
+        };
+        let t = if time_sec.is_finite() {
+            time_sec.clamp(0.0, clip.stop_time.max(0.0))
+        } else {
+            0.0
+        };
+        self.phase = ActionPhase::Pinned {
+            seq_idx,
+            stage: chosen_stage,
+            time: t,
+        };
+    }
+
     /// Advance the state machine clock by `dt` seconds.
     pub fn advance(&mut self, dt: f32) {
         let dt = dt.max(0.0).min(0.25);
         match self.phase {
-            ActionPhase::Idle => {}
+            ActionPhase::Idle | ActionPhase::Pinned { .. } => {}
             ActionPhase::Entering { seq_idx, time } => {
                 let next_t = time + dt;
                 let stop = self.sequences[seq_idx]
@@ -2569,6 +2637,14 @@ impl VrcActionRuntime {
                 seq.exit
                     .as_ref()
                     .map(|c| (c, seq.face_exit.as_ref(), time))
+            }
+            ActionPhase::Pinned { seq_idx, stage, time } => {
+                let seq = &self.sequences[seq_idx];
+                match stage {
+                    ActionStageKind::Enter => seq.enter.as_ref().map(|c| (c, seq.face_enter.as_ref(), time)),
+                    ActionStageKind::Loop => seq.loop_clip.as_ref().map(|c| (c, seq.face_loop.as_ref(), time)),
+                    ActionStageKind::Exit => seq.exit.as_ref().map(|c| (c, seq.face_exit.as_ref(), time)),
+                }
             }
         }
     }
