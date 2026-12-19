@@ -356,6 +356,7 @@ pub struct MmdModel {
     window_geometry_source: Option<Arc<WindowGeometrySource>>,
     vrm_skin_lookup: Option<Arc<super::vrm_mesh::VrmSkinLookup>>,
     vrm_skin_palette_buf: Vec<super::vrm_mesh::SkinTransform>,
+    pz_gpu_skin_cache: Option<Arc<super::gpu_skin::GpuSkinCache>>,
     /// 头部骨骼索引缓存（模型加载后计算一次）
     head_bone_index: Option<usize>,
     /// 每个子网格是否属于头部（基于顶点位置自动检测）
@@ -517,6 +518,7 @@ impl MmdModel {
             window_geometry_source: None,
             vrm_skin_lookup: None,
             vrm_skin_palette_buf: Vec::new(),
+            pz_gpu_skin_cache: None,
             head_bone_index: None,
             head_submesh_flags: Vec::new(),
             head_detection_initialized: false,
@@ -540,6 +542,7 @@ impl MmdModel {
         pose.vrm_expression_morphs = self.vrm_expression_morphs.clone();
         pose.window_geometry_source = self.window_geometry_source.clone();
         pose.vrm_skin_lookup = self.vrm_skin_lookup.clone();
+        pose.pz_gpu_skin_cache = self.pz_gpu_skin_cache.clone();
         pose.vertices = Arc::clone(&self.vertices);
         pose.weights = Arc::clone(&self.weights);
         pose.vertex_edge_scales = Arc::clone(&self.vertex_edge_scales);
@@ -1500,6 +1503,92 @@ impl MmdModel {
                 }
             }
         }
+    }
+
+    /// GPU 蒙皮/Morph 模式下的轻量 Morph 更新：跳过顶点/UV 的 CPU 遍历，仅更新骨骼/材质 Morph 与有效权重缓存
+    pub fn update_morph_animation_gpu(&mut self) {
+        self.apply_vrc_fx_morph_weights();
+        if let Some(ref rt) = self.vrc_action_runtime {
+            if rt.is_active() {
+                rt.evaluate_morphs(&mut self.morph_manager);
+            }
+        }
+        self.compute_and_cache_effective_weights();
+        self.pz_root_morph_height = self.pz_root_morph_root.map_or(0.0, |root| {
+            self.morph_manager
+                .root_vertical_offset(root, Some(&self.effective_weights_buf))
+        });
+        let effective = std::mem::take(&mut self.effective_weights_buf);
+        self.morph_manager
+            .apply_non_vertex_morphs(&mut self.bone_manager, &effective);
+        self.effective_weights_buf = effective;
+        if let Some(root) = self.pz_root_morph_root {
+            if let Some(bone) = self.bone_manager.get_bone_mut(root) {
+                bone.animation_translate.y -= self.pz_root_morph_height;
+            }
+        }
+    }
+
+    /// 构建或返回共享的统一 GPU 蒙皮 + CSR 稀疏 Morph 缓存
+    pub fn ensure_gpu_skin_cache(&mut self) -> Arc<super::gpu_skin::GpuSkinCache> {
+        let vertices = &self.vertices;
+        let weights = &self.weights;
+        let bone_count = self.bone_manager.bone_count();
+        let morph_manager = &self.morph_manager;
+        let is_vrm = self.is_vrm;
+        self.pz_gpu_skin_cache
+            .get_or_insert_with(|| {
+                Arc::new(super::gpu_skin::GpuSkinCache::build(
+                    vertices,
+                    weights,
+                    bone_count,
+                    morph_manager,
+                    is_vrm,
+                ))
+            })
+            .clone()
+    }
+
+    /// 导出当帧紧凑 GPU Morph 有效权重（长度 = `cache.gpu_morph_count()`）
+    pub fn copy_pz_gpu_morph_weights(&mut self, out: &mut [f32]) -> usize {
+        let cache = self.ensure_gpu_skin_cache();
+        let count = cache.gpu_morph_count();
+        if count == 0 || out.len() < count {
+            return 0;
+        }
+        if self.effective_weights_buf.len() != self.morph_manager.morph_count() {
+            self.compute_and_cache_effective_weights();
+        }
+        for (dst_idx, &morph_idx) in cache.gpu_morph_indices.iter().enumerate() {
+            out[dst_idx] = self
+                .effective_weights_buf
+                .get(morph_idx)
+                .copied()
+                .unwrap_or(0.0);
+        }
+        count
+    }
+
+    /// 导出当帧 X 镜像统一调色板（每槽 6 vec4：3x4 位置 + 3x3 逆转置法线）及可选保守包围盒
+    pub fn copy_pz_gpu_skin_palette(
+        &mut self,
+        camera_uncollapsed: bool,
+        out: &mut [f32],
+        bounds_out: Option<&mut [f32; 6]>,
+    ) -> usize {
+        let cache = self.ensure_gpu_skin_cache();
+        let slots = cache.palette_slot_count();
+        let needed = slots * super::gpu_skin::GPU_PALETTE_FLOATS_PER_SLOT;
+        if slots == 0 || out.len() < needed {
+            return 0;
+        }
+        let matrices = if camera_uncollapsed {
+            self.camera_skinning_matrices()
+        } else {
+            self.bone_manager.get_skinning_matrices()
+        };
+        cache.pack_palette_mirrored(matrices, &mut out[..needed], bounds_out);
+        slots
     }
 
     /// 更新 VRChat FX / Modular Avatar 运行时参数（供滑条、2D Puppet、姿态开关实时驱动骨骼 BlendTree）
@@ -3139,10 +3228,10 @@ impl MmdModel {
         if !self.pz_playback_ik {
             self.bone_manager.disable_all_ik();
         }
-        self.update_morph_animation();
-
-        if !cpu_skinning {
-            self.compute_and_cache_effective_weights();
+        if cpu_skinning {
+            self.update_morph_animation();
+        } else {
+            self.update_morph_animation_gpu();
             self.sync_gpu_morph_weights_from_cache();
             self.sync_gpu_uv_morph_weights_from_cache();
         }

@@ -8,6 +8,7 @@ mod submesh;
 
 mod bone_mapping;
 mod fbx_loader;
+pub(crate) mod gpu_skin;
 mod modular_avatar;
 mod toon_material;
 mod unity_ids;

@@ -3086,6 +3086,224 @@ pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc
 }
 
 // ============================================================================
+// PZ 统一 GPU 蒙皮 + CSR 稀疏 Morph 接口（支持 PMX / VRM / VRC 多 Skin + 逆转置法线矩阵）
+// ============================================================================
+
+/// 返回元数据：[vertexCount, paletteSlotCount, gpuMorphCount, posDeltaCount, normDeltaCount, uvDeltaCount, flags]
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_GetPZGpuSkinMeta(
+    env: JNIEnv,
+    _class: JClass,
+    model: jlong,
+    out: JIntArray,
+) -> jboolean {
+    let models = MODELS.read().unwrap();
+    let Some(model_arc) = models.get(&model) else {
+        return 0;
+    };
+    let mut model = model_arc.lock().unwrap();
+    let cache = model.ensure_gpu_skin_cache();
+    let meta = [
+        cache.vertex_count as jint,
+        cache.palette_slot_count() as jint,
+        cache.gpu_morph_count() as jint,
+        cache.pos_morph.delta_count() as jint,
+        cache.norm_morph.delta_count() as jint,
+        cache.uv_morph.delta_count() as jint,
+        cache.flags as jint,
+    ];
+    if env.set_int_array_region(&out, 0, &meta).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+/// 一次性复制静态 GPU 蒙皮顶点缓冲（已 X 镜像）：basePos, baseNorm, baseUv, slots(ivec4), weights(vec4)
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyPZGpuSkinStaticBuffers(
+    env: JNIEnv,
+    _class: JClass,
+    model: jlong,
+    base_pos: JByteBuffer,
+    base_norm: JByteBuffer,
+    base_uv: JByteBuffer,
+    slots: JByteBuffer,
+    weights: JByteBuffer,
+) -> jint {
+    let models = MODELS.read().unwrap();
+    let Some(model_arc) = models.get(&model) else {
+        return 0;
+    };
+    let mut model = model_arc.lock().unwrap();
+    let cache = model.ensure_gpu_skin_cache();
+    let v = cache.vertex_count;
+    if v == 0 {
+        return 0;
+    }
+
+    unsafe fn copy_slice<T>(env: &JNIEnv, buf: &JByteBuffer, src: &[T]) -> bool {
+        let bytes = std::mem::size_of_val(src);
+        let Ok(dst) = env.get_direct_buffer_address(buf) else {
+            return false;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(buf) else {
+            return false;
+        };
+        if cap < bytes {
+            return false;
+        }
+        ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst, bytes);
+        true
+    }
+
+    unsafe {
+        if !copy_slice(&env, &base_pos, &cache.base_positions)
+            || !copy_slice(&env, &base_norm, &cache.base_normals)
+            || !copy_slice(&env, &base_uv, &cache.base_uvs)
+            || !copy_slice(&env, &slots, &cache.vertex_slots)
+            || !copy_slice(&env, &weights, &cache.vertex_weights)
+        {
+            return 0;
+        }
+    }
+    v as jint
+}
+
+/// 复制 CSR 稀疏 Morph 缓冲：channel 0=pos, 1=norm, 2=uv
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyPZGpuMorphCsrBuffers(
+    env: JNIEnv,
+    _class: JClass,
+    model: jlong,
+    channel: jint,
+    ranges: JByteBuffer,
+    ids: JByteBuffer,
+    deltas: JByteBuffer,
+) -> jint {
+    let models = MODELS.read().unwrap();
+    let Some(model_arc) = models.get(&model) else {
+        return 0;
+    };
+    let mut model = model_arc.lock().unwrap();
+    let cache = model.ensure_gpu_skin_cache();
+    let table = match channel {
+        0 => &cache.pos_morph,
+        1 => &cache.norm_morph,
+        2 => &cache.uv_morph,
+        _ => return 0,
+    };
+    let count = table.delta_count();
+    if count == 0 {
+        return 0;
+    }
+    unsafe fn copy_slice<T>(env: &JNIEnv, buf: &JByteBuffer, src: &[T]) -> bool {
+        let bytes = std::mem::size_of_val(src);
+        let Ok(dst) = env.get_direct_buffer_address(buf) else {
+            return false;
+        };
+        let Ok(cap) = env.get_direct_buffer_capacity(buf) else {
+            return false;
+        };
+        if cap < bytes {
+            return false;
+        }
+        ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst, bytes);
+        true
+    }
+    unsafe {
+        if !copy_slice(&env, &ranges, &table.ranges)
+            || !copy_slice(&env, &ids, &table.ids)
+            || !copy_slice(&env, &deltas, &table.deltas)
+        {
+            return 0;
+        }
+    }
+    count as jint
+}
+
+/// 导出当帧 X 镜像统一调色板（每槽 96 字节：3x4 位置 + 3x3 逆转置法线）及可选保守包围盒
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyPZGpuSkinPalette(
+    env: JNIEnv,
+    _class: JClass,
+    model: jlong,
+    camera_uncollapsed: jboolean,
+    palette_out: JByteBuffer,
+    bounds_out: JFloatArray,
+) -> jint {
+    let models = MODELS.read().unwrap();
+    let Some(model_arc) = models.get(&model) else {
+        return 0;
+    };
+    let mut model = model_arc.lock().unwrap();
+    let cache = model.ensure_gpu_skin_cache();
+    let slots = cache.palette_slot_count();
+    let needed_bytes = slots * crate::model::gpu_skin::GPU_PALETTE_BYTES_PER_SLOT;
+    if slots == 0 {
+        return 0;
+    }
+    let Ok(dst) = env.get_direct_buffer_address(&palette_out) else {
+        return 0;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&palette_out) else {
+        return 0;
+    };
+    if cap < needed_bytes {
+        return 0;
+    }
+    let want_bounds = !bounds_out.is_null();
+    let mut bounds = [0.0f32; 6];
+    let slice = unsafe {
+        std::slice::from_raw_parts_mut(
+            dst as *mut f32,
+            slots * crate::model::gpu_skin::GPU_PALETTE_FLOATS_PER_SLOT,
+        )
+    };
+    let written = model.copy_pz_gpu_skin_palette(
+        camera_uncollapsed != 0,
+        slice,
+        if want_bounds { Some(&mut bounds) } else { None },
+    );
+    if written > 0 && want_bounds {
+        let _ = env.set_float_array_region(&bounds_out, 0, &bounds);
+    }
+    written as jint
+}
+
+/// 导出当帧紧凑 GPU Morph 有效权重
+#[no_mangle]
+pub extern "system" fn Java_com_littlefoxtail_pzmmd_nativebridge_PzMmdNativeFunc_CopyPZGpuMorphWeights(
+    env: JNIEnv,
+    _class: JClass,
+    model: jlong,
+    weights_out: JByteBuffer,
+) -> jint {
+    let models = MODELS.read().unwrap();
+    let Some(model_arc) = models.get(&model) else {
+        return 0;
+    };
+    let mut model = model_arc.lock().unwrap();
+    let cache = model.ensure_gpu_skin_cache();
+    let count = cache.gpu_morph_count();
+    if count == 0 {
+        return 0;
+    }
+    let needed_bytes = count * 4;
+    let Ok(dst) = env.get_direct_buffer_address(&weights_out) else {
+        return 0;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&weights_out) else {
+        return 0;
+    };
+    if cap < needed_bytes {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(dst as *mut f32, count) };
+    model.copy_pz_gpu_morph_weights(slice) as jint
+}
+
+// ============================================================================
 // VPD 表情预设相关函数
 // ============================================================================
 

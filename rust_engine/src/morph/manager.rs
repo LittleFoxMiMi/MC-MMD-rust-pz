@@ -223,6 +223,30 @@ impl MorphManager {
         }
     }
 
+    /// 仅应用骨骼与材质 Morph（跳过顶点与 UV Morph 的 CPU 遍历，供 GPU 蒙皮/Morph 模式使用）
+    pub fn apply_non_vertex_morphs(&mut self, bone_manager: &mut BoneManager, effective_weights: &[f32]) {
+        for result in &mut self.material_morph_results {
+            result.reset();
+        }
+        for (i, &weight) in effective_weights.iter().enumerate() {
+            if weight.abs() <= MORPH_WEIGHT_EPSILON {
+                continue;
+            }
+            let Some(morph) = self.morphs.get(i) else {
+                continue;
+            };
+            match morph.morph_type {
+                MorphType::Bone => apply_bone_morph(&morph.bone_offsets, weight, bone_manager),
+                MorphType::Material => apply_material_morph(
+                    &morph.material_offsets,
+                    weight,
+                    &mut self.material_morph_results,
+                ),
+                _ => {}
+            }
+        }
+    }
+
     /// 计算所有 Morph 的有效权重（递归展开 Group/Flip），写入外部缓冲区
     pub fn compute_effective_weights_into(&self, out: &mut [f32]) {
         for (i, morph) in self.morphs.iter().enumerate() {
